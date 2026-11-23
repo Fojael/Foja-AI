@@ -67,6 +67,7 @@ async def generate_chat_response(
     model: Optional[str] = None,
     system_prompt: Optional[str] = None,
     format: Optional[str] = None,
+    temperature: Optional[float] = None,
 ) -> str:
     """
     Generate an assistant response using Ollama's /api/chat endpoint.
@@ -89,12 +90,13 @@ async def generate_chat_response(
         if content:
             chat_messages.append({"role": role, "content": content})
 
+    temp = temperature if temperature is not None else settings.TEMPERATURE
     payload = {
         "model": target_model,
         "messages": chat_messages,
         "stream": False,
         "options": {
-            "temperature": settings.TEMPERATURE,
+            "temperature": temp,
             "num_predict": settings.MAX_PREDICT_TOKENS
         }
     }
@@ -160,6 +162,7 @@ async def stream_chat_response(
     model: Optional[str] = None,
     system_prompt: Optional[str] = None,
     format: Optional[str] = None,
+    temperature: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Stream assistant response text chunks from Ollama's /api/chat endpoint with "stream": true.
@@ -180,12 +183,13 @@ async def stream_chat_response(
         if content:
             chat_messages.append({"role": role, "content": content})
 
+    temp = temperature if temperature is not None else settings.TEMPERATURE
     payload = {
         "model": target_model,
         "messages": chat_messages,
         "stream": True,
         "options": {
-            "temperature": settings.TEMPERATURE,
+            "temperature": temp,
             "num_predict": settings.MAX_PREDICT_TOKENS
         }
     }

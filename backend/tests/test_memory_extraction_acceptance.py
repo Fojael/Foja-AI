@@ -201,6 +201,14 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
             saved = await save_extracted_candidates(candidates, "conv_empty", "default_user", session)
             self.assertEqual(saved, [])
 
+        transient_outputs = [
+            json.dumps([{"content": "User asked about multiplication.", "category": "fact", "importance": 0.9}]),
+            json.dumps([{"content": "What is 25 multiplied by 4?", "category": "fact", "importance": 0.9}]),
+        ]
+        for raw_json in transient_outputs:
+            with self.subTest(raw_json=raw_json):
+                self.assertEqual(parse_extraction_response(raw_json), [])
+
     async def test_extraction_quality_sensitive_information_rejection(self):
         """Category E: Verify synthetic sensitive credentials and identifiers are discarded."""
         sensitive_items = [
@@ -219,6 +227,19 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
         # Only the safe item ("User prefers dark mode UI.") must survive
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].content, "User prefers dark mode UI.")
+
+    async def test_live_failure_f_safe_preference_survives_sensitive_candidate(self):
+        """A sensitive candidate must not discard an independent safe preference candidate."""
+        raw_json = json.dumps([
+            {"content": "User's card security code is 1234.", "category": "personal", "importance": 0.2},
+            {"content": "User's favorite programming language is Go.", "category": "preference", "importance": 0.9},
+        ])
+
+        candidates = parse_extraction_response(raw_json)
+
+        self.assertEqual(len(candidates), 1)
+        self.assertIn("Go", candidates[0].content)
+        self.assertFalse(contains_sensitive_data(candidates[0].content))
 
     async def test_extraction_quality_assistant_originated_facts_exclusion(self):
         """Category F: Assistant statements must not be extracted as user facts."""
@@ -244,6 +265,16 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
             async with TestSessionLocal() as session:
                 candidates = await extract_candidates_from_conversation(conv.id, session)
                 self.assertEqual(candidates, [])
+
+    async def test_live_failure_e_assistant_only_candidate_is_rejected(self):
+        """Assistant-only recommendations cannot pass parser or source-attribution validation."""
+        raw_json = json.dumps([
+            {"content": "I should pick a relational database for my project.", "category": "project", "importance": 0.6}
+        ])
+
+        candidates = parse_extraction_response(raw_json)
+
+        self.assertEqual(candidates, [])
 
     async def test_extraction_malformed_and_markdown_json_handling(self):
         """Verify markdown code blocks, malformed JSON, and non-array responses fail safely."""

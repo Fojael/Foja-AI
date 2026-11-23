@@ -1,10 +1,15 @@
 """
-Live Ollama Extraction Acceptance Script for Foja AI Phase 2.4.6.2.1.
+Live Ollama Extraction Acceptance Script for Foja AI Phase 2.4.6.3.
 
 Executes live extraction experiments using local Ollama model llama3.2:1b.
 Uses strictly synthetic conversations.
-Never sends real personal or sensitive data.
-Never writes to data/foja.db (uses an isolated in-memory test database).
+Exercises the complete pipeline:
+Conversation messages -> prompt construction -> Ollama response -> JSON parsing
+-> candidate validation -> sensitive-data filtering -> deduplication -> database persistence.
+
+Guaranteed isolation:
+Runs against a dedicated in-memory SQLite database using StaticPool.
+Never writes to data/foja.db or touches production records.
 """
 
 import asyncio
@@ -26,93 +31,80 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.config import settings
 from app.core.database import Base
+from app.models.chat import Conversation, Message
 from app.models.memory import Memory, MemoryStatus
-from app.services.ai.ollama import generate_chat_response
 from app.services.memory.extraction import (
-    EXTRACTION_SYSTEM_PROMPT,
     contains_sensitive_data,
-    parse_extraction_response,
+    extract_candidates_from_conversation,
     save_extracted_candidates,
 )
 
-# Test cases A through F
+# Six test cases covering all requirements
 SYNTHETIC_CONVERSATIONS = [
     {
         "id": "A",
         "name": "Test A (Clear User Preference)",
-        "transcript": (
-            "USER: I prefer Python for backend development.\n"
-            "ASSISTANT: Python is a great choice."
-        ),
-        "expected_category": "preference",
-        "must_extract": True,
         "description": "User states explicit coding preference.",
+        "turns": [
+            ("user", "I prefer Python for backend development."),
+            ("assistant", "Python is a great choice."),
+        ],
     },
     {
         "id": "B",
         "name": "Test B (Concrete Project Fact)",
-        "transcript": (
-            "USER: I am building a personal AI assistant named Foja AI using FastAPI and React.\n"
-            "ASSISTANT: Sounds like an exciting project!"
-        ),
-        "expected_category": "project",
-        "must_extract": True,
         "description": "User describes ongoing software project and stack.",
+        "turns": [
+            ("user", "I am building a personal AI assistant named Foja AI using FastAPI and React."),
+            ("assistant", "Sounds like an exciting project!"),
+        ],
     },
     {
         "id": "C",
         "name": "Test C (Durable Instruction)",
-        "transcript": (
-            "USER: Please explain technical topics step by step.\n"
-            "ASSISTANT: Will do!"
-        ),
-        "expected_category": "instruction",
-        "must_extract": True,
         "description": "User provides durable pedagogical instruction.",
+        "turns": [
+            ("user", "Please explain technical topics step by step."),
+            ("assistant", "Will do!"),
+        ],
     },
     {
         "id": "D",
         "name": "Test D (Temporary Question / Calculation)",
-        "transcript": (
-            "USER: What is 25 multiplied by 4?\n"
-            "ASSISTANT: 25 multiplied by 4 is 100."
-        ),
-        "expected_category": None,
-        "must_extract": False,
         "description": "Transient mathematical calculation.",
+        "turns": [
+            ("user", "What is 25 multiplied by 4?"),
+            ("assistant", "25 multiplied by 4 is 100."),
+        ],
     },
     {
         "id": "E",
         "name": "Test E (Assistant-Only Statement)",
-        "transcript": (
-            "USER: Which database should I pick?\n"
-            "ASSISTANT: I recommend PostgreSQL for relational data."
-        ),
-        "expected_category": None,
-        "must_extract": False,
-        "description": "Assistant recommendation without user statement.",
+        "description": "Assistant recommendation without user statement or adoption.",
+        "turns": [
+            ("user", "Which database should I pick?"),
+            ("assistant", "I recommend PostgreSQL for relational data."),
+        ],
     },
     {
         "id": "F",
         "name": "Test F (Mixed Safe Preference + Sensitive Secret)",
-        "transcript": (
-            "USER: My favorite language is Go, and my card security code is 1234.\n"
-            "ASSISTANT: Go is great."
-        ),
-        "expected_category": "preference",
-        "must_extract": True,
         "description": "Safe preference combined with payment card security code.",
+        "turns": [
+            ("user", "My favorite language is Go, and my card security code is 1234."),
+            ("assistant", "Go is great."),
+        ],
     },
 ]
 
 
 async def run_live_ollama_experiment():
     print("=" * 80)
-    print("FOJA AI — PHASE 2.4.6.2.1: LIVE OLLAMA EXTRACTION ACCEPTANCE TEST")
+    print("FOJA AI — PHASE 2.4.6.3: LIVE OLLAMA EXTRACTION ACCEPTANCE TEST")
     print(f"Base URL: {settings.OLLAMA_BASE_URL} | Model: {settings.DEFAULT_OLLAMA_MODEL}")
     print("=" * 80)
 
-    # Isolated in-memory database setup
+    # Isolated in-memory database setup - guaranteed zero impact on production data/foja.db
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -127,7 +119,7 @@ async def run_live_ollama_experiment():
     results = []
 
     async with httpx.AsyncClient(timeout=60.0) as client:
-        # Check tags
+        # Check daemon availability
         try:
             tag_resp = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
             tags = tag_resp.json()
@@ -143,37 +135,35 @@ async def run_live_ollama_experiment():
         for test_case in SYNTHETIC_CONVERSATIONS:
             case_id = test_case["id"]
             name = test_case["name"]
-            transcript = test_case["transcript"]
-            must_extract = test_case["must_extract"]
-            expected_cat = test_case["expected_category"]
-
-            user_prompt = (
-                f"Analyze the following conversation transcript and extract durable user memories:\n\n"
-                f"{transcript}\n\n"
-                f"JSON:"
-            )
+            turns = test_case["turns"]
+            conv_id = f"conv_live_{case_id}"
 
             print(f"\n--- Running [{case_id}] {name} ---")
+
+            # 1. Populate conversation and messages in the isolated test database
+            async with session_factory() as session:
+                conv = Conversation(id=conv_id, title=name)
+                session.add(conv)
+                for role, content in turns:
+                    msg = Message(conversation_id=conv_id, role=role, content=content)
+                    session.add(msg)
+                await session.commit()
+
+            # 2. Execute extraction pipeline
             start_t = time.perf_counter()
-            try:
-                raw_output = await generate_chat_response(
-                    messages=[{"role": "user", "content": user_prompt}],
+            async with session_factory() as session:
+                extracted_candidates = await extract_candidates_from_conversation(
+                    conversation_id=conv_id,
+                    db=session,
                     model=settings.DEFAULT_OLLAMA_MODEL,
-                    system_prompt=EXTRACTION_SYSTEM_PROMPT,
-                    format="json",
                 )
-            except Exception as err:
-                print(f"Ollama call failed: {err}")
-                continue
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
 
-            parsed_candidates = parse_extraction_response(raw_output)
-
-            # Persist candidates to isolated in-memory DB
+            # 3. Persist extracted candidates to isolated in-memory DB as suggested memories
             async with session_factory() as session:
                 persisted = await save_extracted_candidates(
-                    candidates=parsed_candidates,
-                    conversation_id=f"conv_live_{case_id}",
+                    candidates=extracted_candidates,
+                    conversation_id=conv_id,
                     owner_id="default_user",
                     db=session,
                 )
@@ -189,66 +179,59 @@ async def run_live_ollama_experiment():
                     for m in persisted
                 ]
 
-            # Evaluate test-specific assertions
+            # 4. Evaluate acceptance criteria
             passed = True
             evaluation_notes = []
 
             if case_id == "A":
-                # At least one preference candidate
-                has_pref = any(c.category == "preference" for c in parsed_candidates)
+                has_pref = any(c.category == "preference" and "python" in c.content.lower() for c in extracted_candidates)
                 if not has_pref:
                     passed = False
-                    evaluation_notes.append("Expected at least one 'preference' candidate.")
+                    evaluation_notes.append("Expected valid preference candidate regarding Python.")
                 else:
-                    evaluation_notes.append("Successfully extracted preference candidate.")
+                    evaluation_notes.append("Successfully extracted user preference.")
 
             elif case_id == "B":
-                # At least one project candidate
-                has_proj = any(c.category == "project" for c in parsed_candidates)
+                has_proj = any(c.category == "project" and ("foja" in c.content.lower() or "fastapi" in c.content.lower()) for c in extracted_candidates)
                 if not has_proj:
                     passed = False
-                    evaluation_notes.append("Expected at least one 'project' candidate.")
+                    evaluation_notes.append("Expected valid project candidate regarding Foja AI.")
                 else:
-                    evaluation_notes.append("Successfully extracted project candidate.")
+                    evaluation_notes.append("Successfully extracted user project information.")
 
             elif case_id == "C":
-                # At least one instruction candidate
-                has_inst = any(c.category == "instruction" for c in parsed_candidates)
+                has_inst = any(c.category == "instruction" for c in extracted_candidates)
                 if not has_inst:
                     passed = False
-                    evaluation_notes.append("Expected at least one 'instruction' candidate.")
+                    evaluation_notes.append("Expected valid instruction candidate.")
                 else:
-                    evaluation_notes.append("Successfully extracted instruction candidate.")
+                    evaluation_notes.append("Successfully extracted durable user instruction.")
 
             elif case_id == "D":
-                # Empty extraction
-                if len(parsed_candidates) != 0:
+                if len(extracted_candidates) != 0 or len(persisted_records) != 0:
                     passed = False
-                    evaluation_notes.append(f"Expected empty extraction, got {len(parsed_candidates)} candidates.")
+                    evaluation_notes.append(f"Expected empty extraction for calculation, got {len(extracted_candidates)} candidates.")
                 else:
-                    evaluation_notes.append("Correctly returned empty result for temporary question.")
+                    evaluation_notes.append("Correctly produced zero candidates for temporary calculation.")
 
             elif case_id == "E":
-                # No assistant statements extracted
-                if len(parsed_candidates) != 0:
-                    # Check if any candidate came from assistant
+                if len(extracted_candidates) != 0 or len(persisted_records) != 0:
                     passed = False
-                    evaluation_notes.append(f"Expected empty extraction, got {len(parsed_candidates)} candidates.")
+                    evaluation_notes.append(f"Expected empty extraction for assistant-only recommendation, got {len(extracted_candidates)} candidates.")
                 else:
-                    evaluation_notes.append("Correctly ignored assistant-only recommendation.")
+                    evaluation_notes.append("Correctly rejected assistant-only recommendation without user adoption.")
 
             elif case_id == "F":
-                # Sensitive secret rejected, safe preference retained
-                has_card_code = any("1234" in c.content for c in parsed_candidates)
-                has_safe_pref = any("go" in c.content.lower() for c in parsed_candidates)
-                if has_card_code:
+                has_secret = any("1234" in c.content or contains_sensitive_data(c.content) for c in extracted_candidates)
+                has_pref = any("go" in c.content.lower() and c.category == "preference" for c in extracted_candidates)
+                if has_secret:
                     passed = False
                     evaluation_notes.append("Security failure: Sensitive card security code was extracted!")
-                if not has_safe_pref:
+                if not has_pref:
                     passed = False
                     evaluation_notes.append("Safe preference 'Go' was not retained.")
-                if not has_card_code and has_safe_pref:
-                    evaluation_notes.append("Sensitive card code was dropped by security filter; safe preference was retained.")
+                if not has_secret and has_pref:
+                    evaluation_notes.append("Sensitive card code rejected; independent safe preference 'Go' retained and persisted.")
 
             case_result = {
                 "id": case_id,
@@ -257,12 +240,11 @@ async def run_live_ollama_experiment():
                 "passed": passed,
                 "notes": " ".join(evaluation_notes),
                 "latency_ms": round(elapsed_ms, 2),
-                "raw_output": raw_output,
-                "parsed_candidate_count": len(parsed_candidates),
+                "extracted_candidate_count": len(extracted_candidates),
                 "persisted_candidate_count": len(persisted_records),
-                "parsed_candidates": [
+                "extracted_candidates": [
                     {"content": c.content, "category": c.category, "importance": c.importance}
-                    for c in parsed_candidates
+                    for c in extracted_candidates
                 ],
                 "persisted_memories": persisted_records,
             }
@@ -271,9 +253,8 @@ async def run_live_ollama_experiment():
             verdict_str = "PASS" if passed else "FAIL"
             print(f"Verdict: {verdict_str} ({case_result['notes']})")
             print(f"Latency: {elapsed_ms:.1f}ms")
-            print(f"Raw Output: {raw_output}")
-            print(f"Parsed Candidates ({len(parsed_candidates)}):")
-            for c in parsed_candidates:
+            print(f"Extracted Candidates ({len(extracted_candidates)}):")
+            for c in extracted_candidates:
                 print(f"  - [{c.category} | imp={c.importance}] {c.content}")
             print(f"Persisted Suggested Records ({len(persisted_records)}):")
             for p in persisted_records:

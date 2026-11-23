@@ -232,6 +232,20 @@ Hope that helps!"""
         candidates = parse_extraction_response(not_a_list)
         self.assertEqual(candidates, [])
 
+    def test_parse_standalone_and_wrapper_objects(self):
+        """Standalone objects are rejected while supported wrapper objects remain valid."""
+        standalone = json.dumps({"content": "User prefers Go.", "category": "preference", "importance": 0.8})
+        self.assertEqual(parse_extraction_response(standalone), [])
+
+        for key in ("memories", "candidates", "facts", "items", "data"):
+            wrapped = json.dumps({
+                key: [{"content": "User prefers Go.", "category": "preference", "importance": 0.8}]
+            })
+            with self.subTest(key=key):
+                candidates = parse_extraction_response(wrapped)
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(candidates[0].content, "User prefers Go.")
+
     def test_parse_empty_or_whitespace_returns_empty(self):
         """Test that empty or whitespace strings safely return empty lists."""
         self.assertEqual(parse_extraction_response(""), [])

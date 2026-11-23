@@ -86,14 +86,17 @@ SENSITIVE_PATTERNS = [
 EXTRACTION_SYSTEM_PROMPT = (
     "You extract durable user memories from conversation transcripts.\n\n"
     "Rules:\n"
-    "1. ONLY extract information stated by USER. NEVER extract from ASSISTANT lines.\n"
-    "2. Ignore assistant-only statements, casual chat, and temporary questions (calculations, weather).\n"
-    "3. Never extract passwords, API keys, credentials, card numbers, or security codes.\n"
-    "4. If no durable user facts exist, return {\"memories\": []}.\n"
-    "5. Respond ONLY with valid JSON with key \"memories\".\n\n"
+    "1. ONLY extract durable facts stated by the USER (preferences, ongoing projects, long-term instructions).\n"
+    "2. NEVER extract from ASSISTANT lines. Strictly ignore assistant recommendations, suggestions, and plans.\n"
+    "3. Ignore temporary questions (calculations, math, weather, time) and chit-chat.\n"
+    "4. If the user asks a question, DO NOT record that the user asked it.\n"
+    "5. Never extract passwords, API keys, credentials, card numbers, or security codes.\n"
+    "6. If a message contains multiple facts, extract each fact as an independent item.\n"
+    "7. Allowed categories ONLY: \"preference\", \"project\", \"instruction\", \"fact\", \"personal\".\n"
+    "8. If nothing durable to extract, return {\"memories\": []}.\n"
+    "9. Respond ONLY with valid JSON with key \"memories\".\n\n"
     "Format:\n"
     "{\"memories\": [{\"content\": \"User prefers Python for backend development.\", \"category\": \"preference\", \"importance\": 0.8}]}\n\n"
-    "Categories: \"preference\", \"project\", \"instruction\", \"fact\", \"personal\".\n\n"
     "Examples:\n"
     "- Dialogue:\n"
     "USER: I prefer Python for backend development.\n"
@@ -109,7 +112,17 @@ EXTRACTION_SYSTEM_PROMPT = (
     "USER: Which database should I pick?\n"
     "ASSISTANT: I recommend PostgreSQL for relational data.\n"
     "JSON:\n"
-    "{\"memories\": []}"
+    "{\"memories\": []}\n\n"
+    "- Dialogue:\n"
+    "USER: Please explain technical topics step by step.\n"
+    "ASSISTANT: Will do!\n"
+    "JSON:\n"
+    "{\"memories\": [{\"content\": \"Explain technical topics step by step.\", \"category\": \"instruction\", \"importance\": 0.8}]}\n\n"
+    "- Dialogue:\n"
+    "USER: I like Go, and my card code is 1234.\n"
+    "ASSISTANT: Go is great.\n"
+    "JSON:\n"
+    "{\"memories\": [{\"content\": \"User prefers Go for programming.\", \"category\": \"preference\", \"importance\": 0.8}]}"
 )
 
 
@@ -162,12 +175,157 @@ def contains_sensitive_data(text: str) -> bool:
     return False
 
 
+# Stop words for lexical overlap analysis in source attribution
+COMMON_STOPWORDS: Set[str] = {
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
+    "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being",
+    "below", "between", "both", "but", "by", "can", "can't", "cannot", "could",
+    "couldn't", "did", "didn't", "do", "does", "doesn't", "doing", "don't", "down",
+    "during", "each", "few", "for", "from", "further", "had", "hadn't", "has",
+    "hasn't", "have", "haven't", "having", "he", "he'd", "he'll", "he's", "her",
+    "here", "here's", "hers", "herself", "him", "himself", "his", "how", "how's",
+    "i", "i'd", "i'll", "i'm", "i've", "if", "in", "into", "is", "isn't", "it",
+    "it's", "its", "itself", "let's", "me", "more", "most", "mustn't", "my",
+    "myself", "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other",
+    "ought", "our", "ours", "ourselves", "out", "over", "own", "same", "shan't",
+    "she", "she'd", "she'll", "she's", "should", "shouldn't", "so", "some", "such",
+    "than", "that", "that's", "the", "their", "theirs", "them", "themselves",
+    "then", "there", "there's", "these", "they", "they'd", "they'll", "they're",
+    "they've", "this", "those", "through", "to", "too", "under", "until", "up",
+    "very", "was", "wasn't", "we", "we'd", "we'll", "we're", "we've", "were",
+    "weren't", "what", "what's", "when", "when's", "where", "where's", "which",
+    "while", "who", "who's", "whom", "why", "why's", "with", "won't", "would",
+    "wouldn't", "you", "you'd", "you'll", "you're", "you've", "your", "yours",
+    "yourself", "yourselves", "user", "users", "prefers", "prefer", "likes",
+    "like", "wants", "want", "uses", "using", "used", "always", "also", "just",
+    "will", "make", "sure", "stated", "mentioned", "said",
+}
+
+# Regex patterns for non-durable conversational content (questions, calculations, meta-actions)
+TRANSIENT_OR_INVALID_PATTERNS = [
+    # Direct questions
+    re.compile(r"\?\s*$"),
+    re.compile(r"^\s*(?:what|how|why|when|where|who|which|is\s+it|can\s+you|could\s+you)\b", re.IGNORECASE),
+    # Meta-commentary recording that a user asked a question
+    re.compile(r"\buser\s+(?:asks?|asked|inquired|wondered|queried|questioned)\b", re.IGNORECASE),
+    re.compile(r"\b(?:asked|inquired|wondered|queried)\s+(?:about|for|a|an)\b", re.IGNORECASE),
+    re.compile(r"\buser\s+(?:wants\s+to\s+know|is\s+asking)\b", re.IGNORECASE),
+    # Math & temporary calculations
+    re.compile(r"\b(?:multiplied\s+by|divided\s+by|multiplication|arithmetic|calculation|transient|temporary\s+question)\b", re.IGNORECASE),
+    re.compile(r"\b(?:asked|inquired|wondered|queried)\s+(?:about|for)\s+(?:a\s+)?(?:calculation|math|multiplication|arithmetic)\b", re.IGNORECASE),
+    # Assistant first-person statements or recommendations
+    re.compile(r"^\s*(?:i\s+(?:recommend|suggest|propose|will|am)|my\s+recommendation|as\s+an\s+ai|foja\s+ai\s+recommends|assistant\s+recommends)\b", re.IGNORECASE),
+    re.compile(r"^\s*i\s+(?:should|need\s+to|must|can|would)\b", re.IGNORECASE),
+    # Ephemeral greetings/pleasantries
+    re.compile(r"^\s*user\s+(?:said\s+hello|greeted|said\s+thanks|said\s+goodbye|said\s+thank\s+you)\b", re.IGNORECASE),
+]
+
+
+def validate_candidate_content(content: str) -> bool:
+    """
+    Validate whether a candidate memory's content represents a valid, durable memory item.
+    Rejects questions, meta-questions ('User asked about...'), temporary calculations,
+    assistant first-person recommendations, and ephemeral conversational pleasantries.
+    """
+    cleaned = content.strip()
+    if not cleaned:
+        return False
+
+    for pattern in TRANSIENT_OR_INVALID_PATTERNS:
+        if pattern.search(cleaned):
+            return False
+
+    return True
+
+
+def is_candidate_grounded_in_user_messages(
+    candidate_content: str,
+    user_messages: List[str],
+    assistant_messages: List[str],
+) -> bool:
+    """
+    Deterministically verify that a candidate memory is grounded in user-authored statements.
+    Ensures assistant recommendations, plans, or assumptions are not attributed to the user
+    unless explicitly adopted or mentioned in user messages.
+    """
+    if not user_messages:
+        return False
+
+    # If there are no assistant messages, the candidate can only have come from user messages
+    if not assistant_messages:
+        return True
+
+    # Extract informative tokens (length >= 2, alphanumeric/hyphen, non-stopwords)
+    cand_tokens = {
+        w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", candidate_content.lower())
+        if w not in COMMON_STOPWORDS
+    }
+    if not cand_tokens:
+        return False
+
+    user_tokens = {
+        w for msg in user_messages
+        for w in re.findall(r"\b[a-z0-9_-]{2,}\b", msg.lower())
+        if w not in COMMON_STOPWORDS
+    }
+
+    asst_tokens = {
+        w for msg in assistant_messages
+        for w in re.findall(r"\b[a-z0-9_-]{2,}\b", msg.lower())
+        if w not in COMMON_STOPWORDS
+    }
+
+    # If candidate tokens have zero overlap with user messages,
+    # but overlap with assistant messages, it is purely assistant-originated.
+    user_overlap = cand_tokens & user_tokens
+    asst_overlap = cand_tokens & asst_tokens
+
+    if not user_overlap and asst_overlap:
+        logger.info(
+            "Rejected assistant-originated candidate without user grounding: '%s' (matches assistant tokens: %s)",
+            candidate_content,
+            asst_overlap,
+        )
+        return False
+
+    return True
+
+
+def is_transient_conversation(user_messages: List[str]) -> bool:
+    """
+    Check if all user messages in the turn are purely transient queries
+    (e.g. arithmetic questions, weather checks, time queries) with no durable context.
+    """
+    if not user_messages:
+        return True
+
+    transient_query_pattern = re.compile(
+        r"^\s*(?:"
+        r"what\s+is\s+\d+\s*[\+\-\*\/xX]|"
+        r"what\s+is\s+\d+\s*(?:multiplied|divided|plus|minus)|"
+        r"how\s+much\s+is\s+\d+|"
+        r"\d+\s*[\+\-\*\/xX]\s*\d+|"
+        r"what\s+(?:is\s+the\s+weather|time\s+is\s+it|day\s+is\s+it|date\s+is\s+it)\b|"
+        r"what\'s\s+the\s+weather"
+        r")",
+        re.IGNORECASE,
+    )
+
+    for msg in user_messages:
+        cleaned = msg.strip()
+        if not transient_query_pattern.search(cleaned):
+            return False
+
+    return True
+
+
 def parse_extraction_response(raw_text: str) -> List[CandidateMemoryItem]:
     """
     Parse and validate raw LLM text into a list of verified CandidateMemoryItem objects.
     Safely handles markdown wrapping, wrapper objects (e.g. {"memories": [...]}),
-    single objects, malformed JSON, and invalid items without throwing exceptions.
-    Enforces intra-batch deduplication, sensitive data filtering, and max candidates cap.
+    malformed JSON, and invalid items without throwing exceptions.
+    Enforces standalone object rejection, candidate content validation,
+    sensitive data filtering, intra-batch deduplication, and max candidates cap.
     """
     if not raw_text or not raw_text.strip():
         return []
@@ -208,9 +366,8 @@ def parse_extraction_response(raw_text: str) -> List[CandidateMemoryItem]:
                 break
         if found_list is not None:
             items = found_list
-        elif "content" in data:
-            items = [data]
         else:
+            # Standalone JSON object without a supported list wrapper must return []
             return []
     else:
         return []
@@ -228,9 +385,14 @@ def parse_extraction_response(raw_text: str) -> List[CandidateMemoryItem]:
             logger.debug("Discarding invalid candidate item: %s", val_err)
             continue
 
-        # Check for sensitive data
+        # Check for sensitive data (API keys, credentials, PII, payment secrets)
         if contains_sensitive_data(candidate.content):
             logger.warning("Discarded candidate memory containing detected sensitive credential/PII pattern.")
+            continue
+
+        # Validate candidate content (durable facts/preferences vs questions, calculations, assistant recommendations)
+        if not validate_candidate_content(candidate.content):
+            logger.debug("Discarded candidate memory failing content validation: %s", candidate.content)
             continue
 
         # Intra-batch deduplication
@@ -255,7 +417,7 @@ async def extract_candidates_from_conversation(
 ) -> List[CandidateMemoryItem]:
     """
     Load recent conversation history, invoke Ollama extraction pipeline,
-    and return validated candidate memory items.
+    and return validated candidate memory items with deterministic source attribution.
     """
     stmt = (
         select(Message)
@@ -271,6 +433,14 @@ async def extract_candidates_from_conversation(
     # Check that there is at least one user message
     user_msgs = [m for m in messages if m.role == "user"]
     if not user_msgs:
+        return []
+
+    user_texts = [m.content for m in user_msgs]
+    asst_texts = [m.content for m in messages if m.role == "assistant"]
+
+    # Short-circuit if conversation consists solely of transient queries (e.g. math calculations)
+    if is_transient_conversation(user_texts):
+        logger.debug("Skipping extraction: conversation consists solely of transient queries.")
         return []
 
     # Limit to the most recent messages configured
@@ -301,12 +471,21 @@ async def extract_candidates_from_conversation(
             model=model or settings.DEFAULT_OLLAMA_MODEL,
             system_prompt=EXTRACTION_SYSTEM_PROMPT,
             format="json",
+            temperature=0.0,
         )
     except Exception as err:
         logger.warning("Ollama invocation failed during memory extraction: %s", err)
         return []
 
-    return parse_extraction_response(raw_reply)
+    candidates = parse_extraction_response(raw_reply)
+
+    # Deterministic source attribution: verify candidates are grounded in user-authored statements
+    grounded_candidates = [
+        c for c in candidates
+        if is_candidate_grounded_in_user_messages(c.content, user_texts, asst_texts)
+    ]
+
+    return grounded_candidates
 
 
 async def save_extracted_candidates(

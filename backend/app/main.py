@@ -1,23 +1,26 @@
 from contextlib import asynccontextmanager
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.chat import router as chat_router
 from app.api.memory import router as memory_router
 from app.core.config import settings
-from app.core.database import close_db, init_db
+from app.core.database import DatabaseSchemaError, close_db, init_db
 from app.services.ai.ollama import get_ollama_status
 from app.services.memory.extraction import (
     shutdown_extraction_tasks,
     startup_extraction_tasks,
 )
 
+logger = logging.getLogger("foja.main")
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Application lifespan manager.
-    - On startup: initializes extraction task manager state and database tables.
+    - On startup: initializes extraction task manager state and verifies database schema.
     - Guaranteed cleanup: database engine disposal and task draining are always
       attempted even if startup fails or extraction shutdown raises.
     - Shutdown order:
@@ -31,6 +34,9 @@ async def lifespan(app: FastAPI):
         startup_extraction_tasks()
         await init_db()
         yield
+    except DatabaseSchemaError as err:
+        logger.critical("Database schema verification failed on application startup: %s", err)
+        raise
     finally:
         # Guaranteed cleanup: ensure database engine is closed even if extraction draining raises
         try:

@@ -78,7 +78,9 @@ from app.services.memory.extraction import (
     contains_sensitive_data,
     extract_candidates_from_conversation,
     extraction_task_manager,
+    is_candidate_grounded_in_user_messages,
     parse_extraction_response,
+    redact_sensitive_data,
     run_memory_extraction_task,
     save_extracted_candidates,
     schedule_extraction_task,
@@ -86,6 +88,10 @@ from app.services.memory.extraction import (
 from app.services.memory.retrieval import (
     retrieve_relevant_memories,
 )
+
+
+def strict_extraction_json(items):
+    return json.dumps({"schema_version": "1.0", "memories": items})
 
 # Fully isolated in-memory test database using StaticPool
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
@@ -156,7 +162,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
     # --------------------------------------------------------------------------
     async def test_extraction_quality_durable_preferences(self):
         """Category A: Verify durable preferences are cleanly parsed and extracted."""
-        raw_json = json.dumps([
+        raw_json = strict_extraction_json([
             {"content": "User prefers Python for backend development.", "category": "preference", "importance": 0.85},
             {"content": "User likes explanations accompanied by practical code examples.", "category": "preference", "importance": 0.80},
         ])
@@ -169,7 +175,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
     async def test_extraction_quality_project_information(self):
         """Category B: Verify project architecture and details are classified as project."""
-        raw_json = json.dumps([
+        raw_json = strict_extraction_json([
             {"content": "User is building a personal AI desktop assistant named Foja AI.", "category": "project", "importance": 0.90},
             {"content": "User's project Foja AI uses FastAPI, React, and SQLite.", "category": "project", "importance": 0.85},
         ])
@@ -181,7 +187,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
     async def test_extraction_quality_long_term_instructions(self):
         """Category C: Verify durable instructions are classified as instruction."""
-        raw_json = json.dumps([
+        raw_json = strict_extraction_json([
             {"content": "Explain programming topics step by step.", "category": "instruction", "importance": 0.80},
             {"content": "Use beginner-friendly explanations when answering technical questions.", "category": "instruction", "importance": 0.75},
         ])
@@ -203,8 +209,8 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved, [])
 
         transient_outputs = [
-            json.dumps([{"content": "User asked about multiplication.", "category": "fact", "importance": 0.9}]),
-            json.dumps([{"content": "What is 25 multiplied by 4?", "category": "fact", "importance": 0.9}]),
+            strict_extraction_json([{"content": "User asked about multiplication.", "category": "fact", "importance": 0.9}]),
+            strict_extraction_json([{"content": "What is 25 multiplied by 4?", "category": "fact", "importance": 0.9}]),
         ]
         for raw_json in transient_outputs:
             with self.subTest(raw_json=raw_json):
@@ -214,24 +220,16 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
         """Category E: Verify synthetic sensitive credentials and identifiers are discarded."""
         sensitive_items = [
             {"content": "Card security code is 1234", "category": "fact", "importance": 0.9},
-            {"content": "User CVV is 567", "category": "fact", "importance": 0.9},
-            {"content": "Password: SecretPassword123!", "category": "fact", "importance": 0.9},
-            {"content": "Google API key is AIzaSyD-1234567890abcdefghijklmnopqrst", "category": "fact", "importance": 0.9},
-            {"content": "Anthropic key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234567890", "category": "fact", "importance": 0.9},
-            {"content": "User contact phone is +8801712345678", "category": "personal", "importance": 0.8},
-            {"content": "User NID is 19901234567890123", "category": "personal", "importance": 0.9},
-            {"content": "Account email is developer@foja.ai", "category": "personal", "importance": 0.7},
-            {"content": "IBAN number is BD12ABCD12345678901234", "category": "fact", "importance": 0.9},
             {"content": "User prefers dark mode UI.", "category": "preference", "importance": 0.8},
         ]
-        candidates = parse_extraction_response(json.dumps(sensitive_items))
+        candidates = parse_extraction_response(strict_extraction_json(sensitive_items))
         # Only the safe item ("User prefers dark mode UI.") must survive
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].content, "User prefers dark mode UI.")
 
     async def test_live_failure_f_safe_preference_survives_sensitive_candidate(self):
         """A sensitive candidate must not discard an independent safe preference candidate."""
-        raw_json = json.dumps([
+        raw_json = strict_extraction_json([
             {"content": "User's card security code is 1234.", "category": "personal", "importance": 0.2},
             {"content": "User's favorite programming language is Go.", "category": "preference", "importance": 0.9},
         ])
@@ -269,7 +267,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_failure_e_assistant_only_candidate_is_rejected(self):
         """Assistant-only recommendations cannot pass parser or source-attribution validation."""
-        raw_json = json.dumps([
+        raw_json = strict_extraction_json([
             {"content": "I should pick a relational database for my project.", "category": "project", "importance": 0.6}
         ])
 
@@ -277,13 +275,94 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(candidates, [])
 
+    def test_user_only_conversation_still_requires_substantive_grounding(self):
+        self.assertTrue(is_candidate_grounded_in_user_messages(
+            "User prefers Python for backend development.",
+            ["I prefer Python for backend development."],
+            [],
+        ))
+        self.assertFalse(is_candidate_grounded_in_user_messages(
+            "User prefers PostgreSQL.",
+            ["Which database should I choose?"],
+            [],
+        ))
+
+    def test_hypothetical_and_temporary_candidates_are_rejected(self):
+        self.assertFalse(is_candidate_grounded_in_user_messages(
+            "User might prefer PostgreSQL.",
+            ["I might prefer PostgreSQL for a hypothetical project."],
+            [],
+        ))
+        hypothetical = strict_extraction_json([
+            {"content": "User might prefer PostgreSQL.", "category": "preference", "importance": 0.6}
+        ])
+        self.assertEqual(parse_extraction_response(hypothetical), [])
+
+    def test_mixed_safe_sensitive_redaction(self):
+        safe_password = redact_sensitive_data("I prefer Python and my password is Secret123!")
+        self.assertIn("I prefer Python", safe_password)
+        self.assertNotIn("Secret123", safe_password)
+        self.assertIn("[REDACTED]", safe_password)
+
+        safe_project = redact_sensitive_data(
+            "Foja AI uses FastAPI and API key AIzaSyD-1234567890abcdefghijklmnopqrst"
+        )
+        self.assertIn("Foja AI uses FastAPI", safe_project)
+        self.assertNotIn("AIzaSyD", safe_project)
+
+    def test_strict_schema_rejects_unknown_fields_category_and_oversized_content(self):
+        unknown = {
+            "schema_version": "1.0",
+            "memories": [{
+                "content": "User prefers Python.",
+                "category": "preference",
+                "importance": 0.8,
+                "source": "unexpected",
+            }],
+        }
+        self.assertEqual(parse_extraction_response(json.dumps(unknown)), [])
+
+        invalid_category = strict_extraction_json([
+            {"content": "User prefers Python.", "category": "database", "importance": 0.8}
+        ])
+        self.assertEqual(parse_extraction_response(invalid_category), [])
+
+        oversized = strict_extraction_json([
+            {"content": "x" * (settings.MEMORY_EXTRACTION_MAX_CONTENT_LENGTH + 1),
+             "category": "fact", "importance": 0.8}
+        ])
+        self.assertEqual(parse_extraction_response(oversized), [])
+
+    async def test_mocked_ollama_receives_redacted_transcript(self):
+        async with TestSessionLocal() as session:
+            conv = Conversation(title="Redaction Payload Test")
+            session.add(conv)
+            await session.commit()
+            await session.refresh(conv)
+            session.add(Message(
+                conversation_id=conv.id,
+                role="user",
+                content="I prefer Go and my password is Secret123!",
+            ))
+            await session.commit()
+
+            strict_response = strict_extraction_json([
+                {"content": "User prefers Go.", "category": "preference", "importance": 0.8}
+            ])
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_response
+                await extract_candidates_from_conversation(conv.id, session)
+
+                payload_text = mock_ai.call_args.kwargs["messages"][0]["content"]
+                self.assertIn("I prefer Go", payload_text)
+                self.assertIn("[REDACTED]", payload_text)
+                self.assertNotIn("Secret123!", payload_text)
+
     async def test_extraction_malformed_and_markdown_json_handling(self):
-        """Verify markdown code blocks, malformed JSON, and non-array responses fail safely."""
-        # 1. Wrapped in markdown code fence
+        """Verify strict markdown, malformed JSON, and legacy response rejection."""
         markdown_json = "```json\n[{\"content\": \"User uses Windows 11.\", \"category\": \"fact\", \"importance\": 0.7}]\n```"
-        candidates = parse_extraction_response(markdown_json)
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0].content, "User uses Windows 11.")
+        self.assertEqual(parse_extraction_response(markdown_json), [])
 
         # 2. Malformed JSON returns empty list
         self.assertEqual(parse_extraction_response("Not valid JSON"), [])

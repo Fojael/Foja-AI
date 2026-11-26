@@ -3,8 +3,8 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Set
-from pydantic import BaseModel, Field, field_validator
+from typing import Any, Dict, List, Literal, Optional, Set
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,8 +52,9 @@ SENSITIVE_PATTERNS = [
     re.compile(r"\beyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{4,}\b"),
 
     # 2. Passwords, Credentials & Private Keys
+    re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----", re.IGNORECASE),
     re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", re.IGNORECASE),
-    re.compile(r"\b(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token)\s*[:=]\s*\S+", re.IGNORECASE),
+    re.compile(r"\b(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token)\s*(?:is\s+|[:=]\s*)\S+", re.IGNORECASE),
 
     # 3. Payment & Banking Credentials
     # Credit Card Numbers
@@ -88,49 +89,55 @@ EXTRACTION_SYSTEM_PROMPT = (
     "Rules:\n"
     "1. ONLY extract durable facts stated by the USER (preferences, ongoing projects, long-term instructions).\n"
     "2. NEVER extract from ASSISTANT lines. Strictly ignore assistant recommendations, suggestions, and plans.\n"
-    "3. Ignore temporary questions (calculations, math, weather, time) and chit-chat.\n"
+    "3. Ignore temporary questions, hypothetical statements, calculations, weather, time, and chit-chat.\n"
     "4. If the user asks a question, DO NOT record that the user asked it.\n"
-    "5. Never extract passwords, API keys, credentials, card numbers, or security codes.\n"
+    "5. Never extract passwords, API keys, credentials, card numbers, security codes, identity numbers, phone numbers, or email addresses.\n"
+    "5a. Sensitive text may appear as [REDACTED]; never invent or recover a redacted value.\n"
     "6. If a message contains multiple facts, extract each fact as an independent item.\n"
     "7. Allowed categories ONLY: \"preference\", \"project\", \"instruction\", \"fact\", \"personal\".\n"
-    "8. If nothing durable to extract, return {\"memories\": []}.\n"
-    "9. Respond ONLY with valid JSON with key \"memories\".\n\n"
+    "8. If nothing durable to extract, return {\"schema_version\":\"1.0\",\"memories\":[]}.\n"
+    "9. Respond ONLY with valid JSON containing exactly \"schema_version\" and \"memories\".\n"
+    "10. Do not add extra fields or wrapper keys.\n\n"
     "Format:\n"
-    "{\"memories\": [{\"content\": \"User prefers Python for backend development.\", \"category\": \"preference\", \"importance\": 0.8}]}\n\n"
+    "{\"schema_version\":\"1.0\",\"memories\":[{\"content\":\"User prefers Python for backend development.\",\"category\":\"preference\",\"importance\":0.8}]}\n\n"
     "Examples:\n"
     "- Dialogue:\n"
     "USER: I prefer Python for backend development.\n"
     "ASSISTANT: Python is a great choice.\n"
     "JSON:\n"
-    "{\"memories\": [{\"content\": \"User prefers Python for backend development.\", \"category\": \"preference\", \"importance\": 0.8}]}\n\n"
+    "{\"schema_version\":\"1.0\",\"memories\":[{\"content\":\"User prefers Python for backend development.\",\"category\":\"preference\",\"importance\":0.8}]}\n\n"
     "- Dialogue:\n"
     "USER: What is 25 multiplied by 4?\n"
     "ASSISTANT: 25 multiplied by 4 is 100.\n"
     "JSON:\n"
-    "{\"memories\": []}\n\n"
+    "{\"schema_version\":\"1.0\",\"memories\":[]}\n\n"
     "- Dialogue:\n"
     "USER: Which database should I pick?\n"
     "ASSISTANT: I recommend PostgreSQL for relational data.\n"
     "JSON:\n"
-    "{\"memories\": []}\n\n"
+    "{\"schema_version\":\"1.0\",\"memories\":[]}\n\n"
     "- Dialogue:\n"
     "USER: Please explain technical topics step by step.\n"
     "ASSISTANT: Will do!\n"
     "JSON:\n"
-    "{\"memories\": [{\"content\": \"Explain technical topics step by step.\", \"category\": \"instruction\", \"importance\": 0.8}]}\n\n"
+    "{\"schema_version\":\"1.0\",\"memories\":[{\"content\":\"Explain technical topics step by step.\",\"category\":\"instruction\",\"importance\":0.8}]}\n\n"
     "- Dialogue:\n"
     "USER: I like Go, and my card code is 1234.\n"
     "ASSISTANT: Go is great.\n"
     "JSON:\n"
-    "{\"memories\": [{\"content\": \"User prefers Go for programming.\", \"category\": \"preference\", \"importance\": 0.8}]}"
+    "{\"schema_version\":\"1.0\",\"memories\":[{\"content\":\"User prefers Go for programming.\",\"category\":\"preference\",\"importance\":0.8}]}"
 )
 
 
 class CandidateMemoryItem(BaseModel):
     """Schema representing an extracted candidate memory item."""
-    content: str = Field(..., description="Declarative memory content.")
-    category: str = Field(default="fact", description="Category classification.")
-    importance: float = Field(default=0.5, ge=0.0, le=1.0, description="Importance score between 0.0 and 1.0.")
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(..., strict=True, description="Declarative memory content.")
+    category: Literal["preference", "project", "instruction", "fact", "personal"] = Field(
+        ..., description="One of the documented memory categories."
+    )
+    importance: float = Field(..., strict=True, ge=0.0, le=1.0, description="Importance score between 0.0 and 1.0.")
 
     @field_validator("content")
     @classmethod
@@ -144,24 +151,27 @@ class CandidateMemoryItem(BaseModel):
             )
         return cleaned
 
-    @field_validator("category")
-    @classmethod
-    def validate_category(cls, v: str) -> str:
-        norm = v.strip().lower()
-        if norm in CATEGORY_NORMALIZATION:
-            return CATEGORY_NORMALIZATION[norm]
-        if norm in VALID_CATEGORIES:
-            return norm
-        return MemoryCategory.FACT.value
-
     @field_validator("importance")
     @classmethod
     def validate_importance(cls, v: float) -> float:
-        if v < 0.0:
-            return 0.0
-        if v > 1.0:
-            return 1.0
         return round(float(v), 2)
+
+
+class ExtractionResponse(BaseModel):
+    """Version 1.0 contract for Ollama extraction responses."""
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"] = "1.0"
+    memories: List[CandidateMemoryItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_candidate_count(self):
+        if len(self.memories) > settings.MEMORY_EXTRACTION_MAX_CANDIDATES:
+            raise ValueError(
+                f"Extraction response exceeds maximum candidate count of "
+                f"{settings.MEMORY_EXTRACTION_MAX_CANDIDATES}."
+            )
+        return self
 
 
 def contains_sensitive_data(text: str) -> bool:
@@ -173,6 +183,20 @@ def contains_sensitive_data(text: str) -> bool:
         if pattern.search(text):
             return True
     return False
+
+
+REDACTION_MARKER = "[REDACTED]"
+
+
+def redact_sensitive_data(text: str) -> str:
+    """
+    Redact supported sensitive spans before text is sent to model inference.
+    Redaction is deliberately local and never logs the matched sensitive value.
+    """
+    redacted = text
+    for pattern in SENSITIVE_PATTERNS:
+        redacted = pattern.sub(REDACTION_MARKER, redacted)
+    return redacted
 
 
 # Stop words for lexical overlap analysis in source attribution
@@ -206,6 +230,7 @@ TRANSIENT_OR_INVALID_PATTERNS = [
     # Direct questions
     re.compile(r"\?\s*$"),
     re.compile(r"^\s*(?:what|how|why|when|where|who|which|is\s+it|can\s+you|could\s+you)\b", re.IGNORECASE),
+    re.compile(r"\b(?:hypothetical|imagine|maybe|might|could|would|should|for\s+now|temporarily)\b", re.IGNORECASE),
     # Meta-commentary recording that a user asked a question
     re.compile(r"\buser\s+(?:asks?|asked|inquired|wondered|queried|questioned)\b", re.IGNORECASE),
     re.compile(r"\b(?:asked|inquired|wondered|queried)\s+(?:about|for|a|an)\b", re.IGNORECASE),
@@ -251,11 +276,7 @@ def is_candidate_grounded_in_user_messages(
     if not user_messages:
         return False
 
-    # If there are no assistant messages, the candidate can only have come from user messages
-    if not assistant_messages:
-        return True
-
-    # Extract informative tokens (length >= 2, alphanumeric/hyphen, non-stopwords)
+    # Require substantive grounding even in conversations with no assistant messages.
     cand_tokens = {
         w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", candidate_content.lower())
         if w not in COMMON_STOPWORDS
@@ -263,32 +284,29 @@ def is_candidate_grounded_in_user_messages(
     if not cand_tokens:
         return False
 
-    user_tokens = {
-        w for msg in user_messages
-        for w in re.findall(r"\b[a-z0-9_-]{2,}\b", msg.lower())
-        if w not in COMMON_STOPWORDS
-    }
+    normalized_candidate = " ".join(candidate_content.lower().strip().split())
 
-    asst_tokens = {
-        w for msg in assistant_messages
-        for w in re.findall(r"\b[a-z0-9_-]{2,}\b", msg.lower())
-        if w not in COMMON_STOPWORDS
-    }
+    for msg in user_messages:
+        normalized = " ".join(msg.lower().strip().split())
+        msg_tokens = {
+            w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", normalized)
+            if w not in COMMON_STOPWORDS
+        }
+        overlap = cand_tokens & msg_tokens
 
-    # If candidate tokens have zero overlap with user messages,
-    # but overlap with assistant messages, it is purely assistant-originated.
-    user_overlap = cand_tokens & user_tokens
-    asst_overlap = cand_tokens & asst_tokens
+        if "?" in msg or re.search(
+            r"\b(?:maybe|might|could|would|should|hypothetical|imagine|if\s+i|for\s+now|temporarily)\b",
+            normalized,
+            re.IGNORECASE,
+        ):
+            continue
 
-    if not user_overlap and asst_overlap:
-        logger.info(
-            "Rejected assistant-originated candidate without user grounding: '%s' (matches assistant tokens: %s)",
-            candidate_content,
-            asst_overlap,
-        )
-        return False
+        if len(overlap) >= 2:
+            return True
+        if len(cand_tokens) == 1 and normalized_candidate in normalized:
+            return True
 
-    return True
+    return False
 
 
 def is_transient_conversation(user_messages: List[str]) -> bool:
@@ -306,7 +324,8 @@ def is_transient_conversation(user_messages: List[str]) -> bool:
         r"how\s+much\s+is\s+\d+|"
         r"\d+\s*[\+\-\*\/xX]\s*\d+|"
         r"what\s+(?:is\s+the\s+weather|time\s+is\s+it|day\s+is\s+it|date\s+is\s+it)\b|"
-        r"what\'s\s+the\s+weather"
+        r"what\'s\s+(?:the\s+)?(?:weather|time)|"
+        r"(?:what|how|when|where|which|can|could|should)\b.*\?"
         r")",
         re.IGNORECASE,
     )
@@ -321,69 +340,25 @@ def is_transient_conversation(user_messages: List[str]) -> bool:
 
 def parse_extraction_response(raw_text: str) -> List[CandidateMemoryItem]:
     """
-    Parse and validate raw LLM text into a list of verified CandidateMemoryItem objects.
-    Safely handles markdown wrapping, wrapper objects (e.g. {"memories": [...]}),
-    malformed JSON, and invalid items without throwing exceptions.
-    Enforces standalone object rejection, candidate content validation,
-    sensitive data filtering, intra-batch deduplication, and max candidates cap.
+    Strictly parse the version 1.0 extraction response contract.
+    Markdown, surrounding text, legacy wrappers, extra fields, unknown categories,
+    and malformed or semantically invalid candidates fail safely.
     """
     if not raw_text or not raw_text.strip():
         return []
-
-    text = raw_text.strip()
-
-    # If wrapped in markdown code fence, strip code block markers
-    code_block_match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
-    if code_block_match:
-        text = code_block_match.group(1).strip()
-    else:
-        # Check for start of array '[' or object '{'
-        first_bracket = text.find("[")
-        first_brace = text.find("{")
-        if first_bracket != -1 and (first_brace == -1 or first_bracket < first_brace):
-            end_bracket = text.rfind("]")
-            if end_bracket > first_bracket:
-                text = text[first_bracket:end_bracket + 1].strip()
-        elif first_brace != -1:
-            end_brace = text.rfind("}")
-            if end_brace > first_brace:
-                text = text[first_brace:end_brace + 1].strip()
-
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, ValueError) as err:
-        logger.debug("Failed to decode JSON from extraction response: %s", err)
+    if raw_text.lstrip().startswith("```"):
+        logger.debug("Rejected markdown-wrapped extraction response.")
         return []
 
-    items = []
-    if isinstance(data, list):
-        items = data
-    elif isinstance(data, dict):
-        found_list = None
-        for key in ("memories", "candidates", "facts", "items", "data"):
-            if key in data and isinstance(data[key], list):
-                found_list = data[key]
-                break
-        if found_list is not None:
-            items = found_list
-        else:
-            # Standalone JSON object without a supported list wrapper must return []
-            return []
-    else:
+    try:
+        response = ExtractionResponse.model_validate_json(raw_text)
+    except Exception as err:
+        logger.debug("Rejected invalid extraction response schema.")
         return []
 
     candidates: List[CandidateMemoryItem] = []
     seen_hashes: Set[str] = set()
-
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-
-        try:
-            candidate = CandidateMemoryItem(**item)
-        except Exception as val_err:
-            logger.debug("Discarding invalid candidate item: %s", val_err)
-            continue
+    for candidate in response.memories:
 
         # Check for sensitive data (API keys, credentials, PII, payment secrets)
         if contains_sensitive_data(candidate.content):
@@ -392,7 +367,7 @@ def parse_extraction_response(raw_text: str) -> List[CandidateMemoryItem]:
 
         # Validate candidate content (durable facts/preferences vs questions, calculations, assistant recommendations)
         if not validate_candidate_content(candidate.content):
-            logger.debug("Discarded candidate memory failing content validation: %s", candidate.content)
+            logger.debug("Discarded candidate memory failing semantically invalid content validation.")
             continue
 
         # Intra-batch deduplication
@@ -447,13 +422,24 @@ async def extract_candidates_from_conversation(
     if len(messages) > settings.MEMORY_EXTRACTION_MAX_MESSAGES:
         messages = messages[-settings.MEMORY_EXTRACTION_MAX_MESSAGES:]
 
+    # Resource limits are enforced before sensitive redaction and inference.
+    for msg in messages:
+        if len(msg.content) > settings.MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH:
+            logger.warning("Skipped extraction because a conversation message exceeded the configured resource limit.")
+            return []
+
+    # Redact supported sensitive spans in both user and assistant transcript lines.
     # Format transcript for extraction prompt
     transcript_lines = []
     for msg in messages:
         role_label = msg.role.upper()
-        transcript_lines.append(f"{role_label}: {msg.content}")
+        safe_content = redact_sensitive_data(msg.content)
+        transcript_lines.append(f"{role_label}: {safe_content}")
 
     transcript = "\n".join(transcript_lines)
+    if len(transcript) > settings.MEMORY_EXTRACTION_MAX_TRANSCRIPT_LENGTH:
+        logger.warning("Skipped extraction because the transcript exceeded the configured resource limit.")
+        return []
 
     user_prompt = (
         f"Analyze the following conversation transcript and extract durable user memories:\n\n"
@@ -470,7 +456,7 @@ async def extract_candidates_from_conversation(
             messages=messages_payload,
             model=model or settings.DEFAULT_OLLAMA_MODEL,
             system_prompt=EXTRACTION_SYSTEM_PROMPT,
-            format="json",
+            format=ExtractionResponse.model_json_schema(),
             temperature=0.0,
         )
     except Exception as err:

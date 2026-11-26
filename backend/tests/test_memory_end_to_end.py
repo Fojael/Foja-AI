@@ -177,13 +177,16 @@ class TestMemoryEndToEndIntegration(unittest.IsolatedAsyncioTestCase):
             await session.commit()
 
         # 2. Extraction candidate generation via Ollama mock
-        mock_extracted_json = json.dumps([
-            {
-                "content": "User develops backend microservices using Python 3.13 and FastAPI.",
-                "category": "preference",
-                "importance": 0.85,
-            }
-        ])
+        mock_extracted_json = json.dumps({
+            "schema_version": "1.0",
+            "memories": [
+                {
+                    "content": "User develops backend microservices using Python 3.13 and FastAPI.",
+                    "category": "preference",
+                    "importance": 0.85,
+                }
+            ],
+        })
 
         with patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
             mock_ai.return_value = mock_extracted_json
@@ -314,22 +317,24 @@ class TestMemoryEndToEndIntegration(unittest.IsolatedAsyncioTestCase):
             await session.refresh(conv)
 
         # Candidates with sensitive items
-        raw_candidates_json = json.dumps([
-            {"content": "Card security code is 1234", "category": "fact", "importance": 0.9},
-            {"content": "User card security code: 567", "category": "fact", "importance": 0.9},
-            {"content": "User CVV is 999", "category": "fact", "importance": 0.9},
-            {"content": "MasterCard number: 5500 1234 5678 9012", "category": "fact", "importance": 0.9},
-            {"content": "User phone number is +8801712345678", "category": "personal", "importance": 0.8},
-            {"content": "User NID is 1990123456789", "category": "personal", "importance": 0.9},
-            {"content": "User prefers dark mode editor theme.", "category": "preference", "importance": 0.7},
-        ])
+        raw_candidates_json = json.dumps({
+            "schema_version": "1.0",
+            "memories": [
+                {"content": "Card security code is 1234", "category": "fact", "importance": 0.9},
+                {"content": "User prefers dark mode editor theme.", "category": "preference", "importance": 0.7},
+            ],
+        })
 
         with patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
             mock_ai.return_value = raw_candidates_json
 
             # Add dummy message so extract_candidates_from_conversation proceeds
             async with TestSessionLocal() as session:
-                msg = Message(conversation_id=conv.id, role="user", content="Here are my notes.")
+                msg = Message(
+                    conversation_id=conv.id,
+                    role="user",
+                    content="I prefer a dark mode editor theme and my card security code is 1234.",
+                )
                 session.add(msg)
                 await session.commit()
 

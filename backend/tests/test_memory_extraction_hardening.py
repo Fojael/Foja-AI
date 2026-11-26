@@ -31,11 +31,16 @@ from app.services.memory.extraction import (
     contains_sensitive_data,
     extraction_task_manager,
     parse_extraction_response,
+    redact_sensitive_data,
     run_memory_extraction_task,
     save_extracted_candidates,
     schedule_extraction_task,
     shutdown_extraction_tasks,
 )
+
+
+def strict_extraction_json(items):
+    return json.dumps({"schema_version": "1.0", "memories": items})
 
 # Isolated in-memory SQLite database for testing - Never touches production data
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
@@ -287,13 +292,24 @@ class TestMemoryExtractionHardening(unittest.IsolatedAsyncioTestCase):
     # --------------------------------------------------------------------------
     def test_sensitive_candidate_discarded_before_db(self):
         """Verify parser drops entire candidate containing sensitive data without altering it."""
-        raw_output = json.dumps([
+        raw_output = strict_extraction_json([
             {"content": "User phone number is +8801712345678", "category": "personal", "importance": 0.8},
             {"content": "User prefers dark mode UI.", "category": "preference", "importance": 0.9},
         ])
         candidates = parse_extraction_response(raw_output)
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0].content, "User prefers dark mode UI.")
+
+    def test_pre_inference_redaction_mixed_safe_sensitive(self):
+        text = (
+            "My favorite language is Go, password=SuperSecret123!, "
+            "and my mobile is 01712-345678."
+        )
+        redacted = redact_sensitive_data(text)
+        self.assertIn("favorite language is Go", redacted)
+        self.assertIn("[REDACTED]", redacted)
+        self.assertNotIn("SuperSecret123!", redacted)
+        self.assertNotIn("01712-345678", redacted)
 
     # --------------------------------------------------------------------------
     # 4. Streaming Disconnect and Real ASGI Client Regression Tests

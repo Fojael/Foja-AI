@@ -66,7 +66,7 @@ async def generate_chat_response(
     messages: List[Dict[str, str]],
     model: Optional[str] = None,
     system_prompt: Optional[str] = None,
-    format: Optional[str] = None,
+    format: Optional[Any] = None,
     temperature: Optional[float] = None,
 ) -> str:
     """
@@ -161,7 +161,7 @@ async def stream_chat_response(
     messages: List[Dict[str, str]],
     model: Optional[str] = None,
     system_prompt: Optional[str] = None,
-    format: Optional[str] = None,
+    format: Optional[Any] = None,
     temperature: Optional[float] = None,
 ) -> AsyncGenerator[str, None]:
     """

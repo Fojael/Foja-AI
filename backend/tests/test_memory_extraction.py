@@ -36,9 +36,14 @@ from app.services.memory.extraction import (
     contains_sensitive_data,
     extract_candidates_from_conversation,
     parse_extraction_response,
+    redact_sensitive_data,
     run_memory_extraction_task,
     save_extracted_candidates,
 )
+
+
+def strict_extraction_json(items):
+    return json.dumps({"schema_version": "1.0", "memories": items})
 
 # Isolated in-memory SQLite database for testing - Never touches production data
 TEST_DB_URL = "sqlite+aiosqlite:///:memory:"
@@ -156,21 +161,13 @@ class TestMemoryExtraction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item.category, "preference")
         self.assertEqual(item.importance, 0.85)
 
-        # Context category maps to fact
-        item_ctx = CandidateMemoryItem(
-            content="User is running Python 3.13 on Windows 11.",
-            category="context",
-            importance=0.9
-        )
-        self.assertEqual(item_ctx.category, "fact")
-
-        # Unknown category defaults to fact
-        item_unknown = CandidateMemoryItem(
-            content="User prefers dark theme.",
-            category="custom_unsupported",
-            importance=0.5
-        )
-        self.assertEqual(item_unknown.category, "fact")
+        # Unsupported categories must be rejected
+        with self.assertRaises(ValidationError):
+            CandidateMemoryItem(
+                content="User prefers dark theme.",
+                category="custom_unsupported",
+                importance=0.5,
+            )
 
     def test_candidate_item_schema_invalid_content(self):
         """Test that blank content or content exceeding max length raises ValidationError."""
@@ -183,12 +180,52 @@ class TestMemoryExtraction(unittest.IsolatedAsyncioTestCase):
                 category="fact"
             )
 
+    def test_strict_response_rejects_unknown_fields_and_invalid_category(self):
+        unknown_field = json.dumps({
+            "schema_version": "1.0",
+            "memories": [{
+                "content": "User prefers Python.",
+                "category": "preference",
+                "importance": 0.8,
+                "unexpected": "reject",
+            }],
+        })
+        self.assertEqual(parse_extraction_response(unknown_field), [])
+
+        unknown_category = strict_extraction_json([
+            {"content": "User prefers Python.", "category": "database", "importance": 0.8}
+        ])
+        self.assertEqual(parse_extraction_response(unknown_category), [])
+
+    def test_pre_inference_redaction_preserves_safe_text(self):
+        redacted_password = redact_sensitive_data(
+            "I prefer Python and my password is SuperSecret123!"
+        )
+        self.assertIn("I prefer Python", redacted_password)
+        self.assertIn("[REDACTED]", redacted_password)
+        self.assertNotIn("SuperSecret123!", redacted_password)
+
+        redacted_project = redact_sensitive_data(
+            "Foja AI uses FastAPI and API key sk-1234567890abcdefghijklmnopqrst"
+        )
+        self.assertIn("Foja AI", redacted_project)
+        self.assertIn("FastAPI", redacted_project)
+        self.assertNotIn("sk-1234567890", redacted_project)
+
+    def test_resource_limits_configuration(self):
+        low = Settings(MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH=100)
+        self.assertEqual(low.MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH, 100)
+        with self.assertRaises(ValidationError):
+            Settings(MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH=99)
+        with self.assertRaises(ValidationError):
+            Settings(MEMORY_EXTRACTION_MAX_TRANSCRIPT_LENGTH=499)
+
     # --------------------------------------------------------------------------
     # 3. Parsing and Formatting
     # --------------------------------------------------------------------------
     def test_parse_clean_json_array(self):
         """Test parsing a valid JSON array into CandidateMemoryItem objects."""
-        raw = json.dumps([
+        raw = strict_extraction_json([
             {"content": "User prefers concise code.", "category": "preference", "importance": 0.8},
             {"content": "User works with SQLite and PostgreSQL.", "category": "fact", "importance": 0.7}
         ])
@@ -199,27 +236,22 @@ class TestMemoryExtraction(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidates[1].category, "fact")
 
     def test_parse_markdown_codeblock_json(self):
-        """Test parsing JSON wrapped in markdown code fence."""
+        """Markdown-wrapped JSON must be rejected by the strict contract."""
         raw = """```json
 [
   {"content": "User prefers pytest for unit tests.", "category": "preference", "importance": 0.75}
 ]
 ```"""
-        candidates = parse_extraction_response(raw)
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0].content, "User prefers pytest for unit tests.")
+        self.assertEqual(parse_extraction_response(raw), [])
 
     def test_parse_surrounding_text_json(self):
-        """Test extracting JSON array when surrounded by explanatory conversational text."""
+        """Surrounding explanatory text must be rejected."""
         raw = """Here are the extracted memories from the user conversation:
 [
   {"content": "User is building a desktop app called Foja AI.", "category": "project", "importance": 0.9}
 ]
 Hope that helps!"""
-        candidates = parse_extraction_response(raw)
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0].content, "User is building a desktop app called Foja AI.")
-        self.assertEqual(candidates[0].category, "project")
+        self.assertEqual(parse_extraction_response(raw), [])
 
     def test_parse_malformed_json_returns_empty(self):
         """Test that malformed JSON safely returns an empty list without raising."""
@@ -234,18 +266,17 @@ Hope that helps!"""
         self.assertEqual(candidates, [])
 
     def test_parse_standalone_and_wrapper_objects(self):
-        """Standalone objects are rejected while supported wrapper objects remain valid."""
+        """Standalone objects and legacy wrapper keys are rejected."""
         standalone = json.dumps({"content": "User prefers Go.", "category": "preference", "importance": 0.8})
         self.assertEqual(parse_extraction_response(standalone), [])
 
         for key in ("memories", "candidates", "facts", "items", "data"):
-            wrapped = json.dumps({
-                key: [{"content": "User prefers Go.", "category": "preference", "importance": 0.8}]
+            wrapped_items = [{"content": "User prefers Go.", "category": "preference", "importance": 0.8}]
+            wrapped = json.dumps({key: wrapped_items}) if key != "memories" else json.dumps({
+                "schema_version": "1.0", "unexpected": wrapped_items
             })
             with self.subTest(key=key):
-                candidates = parse_extraction_response(wrapped)
-                self.assertEqual(len(candidates), 1)
-                self.assertEqual(candidates[0].content, "User prefers Go.")
+                self.assertEqual(parse_extraction_response(wrapped), [])
 
     def test_parse_empty_or_whitespace_returns_empty(self):
         """Test that empty or whitespace strings safely return empty lists."""
@@ -266,7 +297,7 @@ Hope that helps!"""
         self.assertTrue(contains_sensitive_data(aws_key))
 
         # Ensure parser discards candidate containing an API key
-        raw = json.dumps([{"content": openai_key, "category": "fact", "importance": 0.5}])
+        raw = strict_extraction_json([{"content": openai_key, "category": "fact", "importance": 0.5}])
         self.assertEqual(parse_extraction_response(raw), [])
 
     def test_sensitive_data_detection_passwords_and_tokens(self):
@@ -279,7 +310,7 @@ Hope that helps!"""
         self.assertTrue(contains_sensitive_data(bearer_text))
         self.assertTrue(contains_sensitive_data(priv_key))
 
-        raw = json.dumps([
+        raw = strict_extraction_json([
             {"content": pwd_text, "category": "fact", "importance": 0.5},
             {"content": bearer_text, "category": "fact", "importance": 0.5},
         ])
@@ -293,7 +324,7 @@ Hope that helps!"""
         self.assertTrue(contains_sensitive_data(cc_text))
         self.assertTrue(contains_sensitive_data(ssn_text))
 
-        raw = json.dumps([{"content": cc_text, "category": "personal", "importance": 0.5}])
+        raw = strict_extraction_json([{"content": cc_text, "category": "personal", "importance": 0.5}])
         self.assertEqual(parse_extraction_response(raw), [])
 
     def test_sensitive_data_safe_normal_content(self):
@@ -312,7 +343,7 @@ Hope that helps!"""
     # --------------------------------------------------------------------------
     def test_intra_batch_deduplication(self):
         """Test that duplicate candidates in the same extraction output are deduplicated."""
-        raw = json.dumps([
+        raw = strict_extraction_json([
             {"content": "User prefers dark mode UI.", "category": "preference", "importance": 0.8},
             {"content": "  USER PREFERS DARK MODE UI.  ", "category": "preference", "importance": 0.7},
             {"content": "User uses Windows 11.", "category": "fact", "importance": 0.9},
@@ -324,13 +355,13 @@ Hope that helps!"""
 
     def test_max_candidates_limit_enforcement(self):
         """Test that extracted candidates are capped at settings.MEMORY_EXTRACTION_MAX_CANDIDATES."""
-        raw = json.dumps([
+        raw = strict_extraction_json([
             {"content": f"User preference number {i}", "category": "preference", "importance": 0.5}
             for i in range(10)
         ])
         with patch.object(settings, "MEMORY_EXTRACTION_MAX_CANDIDATES", 2):
             candidates = parse_extraction_response(raw)
-            self.assertEqual(len(candidates), 2)
+            self.assertEqual(candidates, [])
 
     # --------------------------------------------------------------------------
     # 6. Database Duplicate Suppression (Approved, Suggested, Rejected)
@@ -565,6 +596,29 @@ Hope that helps!"""
             with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
                  patch("app.services.memory.extraction.generate_chat_response") as mock_gen:
                 res = await run_memory_extraction_task(conv.id, owner_id=DEFAULT_OWNER_ID, db=session)
+                self.assertEqual(res, [])
+                mock_gen.assert_not_called()
+
+    async def test_resource_limits_skip_oversized_conversation_before_ollama(self):
+        async with TestSessionLocal() as session:
+            conv = Conversation(title="Oversized Conversation")
+            session.add(conv)
+            await session.flush()
+            session.add(Message(
+                conversation_id=conv.id,
+                role="user",
+                content="x" * 101,
+            ))
+            await session.commit()
+
+            with patch.object(settings, "MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH", 100), \
+                 patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response") as mock_gen:
+                res = await run_memory_extraction_task(
+                    conv.id,
+                    owner_id=DEFAULT_OWNER_ID,
+                    db=session,
+                )
                 self.assertEqual(res, [])
                 mock_gen.assert_not_called()
 

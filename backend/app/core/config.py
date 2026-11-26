@@ -130,6 +130,8 @@ class Settings(BaseSettings):
     MEMORY_EXTRACTION_MAX_CANDIDATES: int = 3
     MEMORY_EXTRACTION_MAX_MESSAGES: int = 10
     MEMORY_EXTRACTION_MAX_CONTENT_LENGTH: int = 500
+    MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH: int = 2000
+    MEMORY_EXTRACTION_MAX_TRANSCRIPT_LENGTH: int = 8000
     MEMORY_EXTRACTION_SHUTDOWN_TIMEOUT_SECONDS: float = 5.0
 
     @field_validator("MEMORY_EXTRACTION_SHUTDOWN_TIMEOUT_SECONDS")
@@ -158,6 +160,20 @@ class Settings(BaseSettings):
     def validate_max_content_length(cls, v: int) -> int:
         if v < 50 or v > 2000:
             raise ValueError("MEMORY_EXTRACTION_MAX_CONTENT_LENGTH must be between 50 and 2000.")
+        return v
+
+    @field_validator("MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH")
+    @classmethod
+    def validate_max_message_length(cls, v: int) -> int:
+        if v < 100 or v > 10000:
+            raise ValueError("MEMORY_EXTRACTION_MAX_MESSAGE_LENGTH must be between 100 and 10000.")
+        return v
+
+    @field_validator("MEMORY_EXTRACTION_MAX_TRANSCRIPT_LENGTH")
+    @classmethod
+    def validate_max_transcript_length(cls, v: int) -> int:
+        if v < 500 or v > 50000:
+            raise ValueError("MEMORY_EXTRACTION_MAX_TRANSCRIPT_LENGTH must be between 500 and 50000.")
         return v
 
     model_config = SettingsConfigDict(

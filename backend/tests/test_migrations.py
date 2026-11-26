@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 # Ensure backend directory is in sys.path
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -16,13 +16,14 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import event, inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from app.core.config import settings
 from app.core.database import (
     DatabaseNotMigratedError,
     DatabaseSchemaError,
     REQUIRED_TABLE_COLUMNS,
+    init_db,
     verify_db_schema,
 )
 
@@ -54,10 +55,18 @@ class TestMigrations(unittest.IsolatedAsyncioTestCase):
         self.temp_db_url = f"sqlite+aiosqlite:///{self.temp_db_path.as_posix()}"
         self.ini_path = BACKEND_DIR / "alembic.ini"
         self.cfg = Config(str(self.ini_path))
+        self.addCleanup(self._cleanup_temp_dir)
 
-    def tearDown(self):
-        """Clean up all temporary files and directories."""
-        shutil.rmtree(self.temp_dir, ignore_errors=True)
+    def _cleanup_temp_dir(self):
+        """Remove temporary files and fail clearly if cleanup itself fails."""
+        if not Path(self.temp_dir).exists():
+            return
+        try:
+            shutil.rmtree(self.temp_dir)
+        except Exception as err:
+            raise RuntimeError(
+                f"Temporary migration test cleanup failed for '{self.temp_dir}': {err}"
+            ) from err
 
     def _run_upgrade(self, target="head"):
         """Run alembic upgrade pointing to isolated database."""
@@ -100,8 +109,20 @@ class TestMigrations(unittest.IsolatedAsyncioTestCase):
         for exp_idx in expected_indexes:
             self.assertIn(exp_idx, indexes)
 
-        # Verify column schema matches expectations
-        for tbl, cols in REQUIRED_TABLE_COLUMNS.items():
+        # Independently verify complete baseline columns (not the runtime whitelist).
+        independently_expected_columns = {
+            "alembic_version": {"version_num"},
+            "conversations": {"id", "title", "created_at", "updated_at"},
+            "messages": {
+                "id", "conversation_id", "role", "content", "model", "created_at",
+            },
+            "memories": {
+                "id", "owner_id", "content", "content_hash", "category", "status",
+                "importance", "is_global", "source_conversation_id",
+                "created_at", "updated_at",
+            },
+        }
+        for tbl, cols in independently_expected_columns.items():
             cur.execute(f"PRAGMA table_info({tbl});")
             actual_cols = {row[1] for row in cur.fetchall()}
             self.assertTrue(
@@ -326,6 +347,447 @@ class TestMigrations(unittest.IsolatedAsyncioTestCase):
             self.assertIn("conversations", str(ctx.exception))
         finally:
             await eng.dispose()
+
+    def _create_bad_database(self, name, table_statements, extra_statements=None):
+        """Create a disposable database with an intentionally altered baseline schema."""
+        db_path = Path(self.temp_dir) / name
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE alembic_version "
+                "(version_num VARCHAR(32) PRIMARY KEY);"
+            )
+            conn.execute(
+                "INSERT INTO alembic_version VALUES ('ead0eefd83b4');"
+            )
+            for statement in table_statements:
+                conn.execute(statement)
+            for statement in extra_statements or []:
+                conn.execute(statement)
+            conn.commit()
+        finally:
+            conn.close()
+        return db_path
+
+    def _baseline_table_statements(
+        self,
+        messages_sql=None,
+        memories_sql=None,
+        conversations_sql=None,
+    ):
+        conversations_sql = conversations_sql or (
+            "CREATE TABLE conversations ("
+            "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+            "title VARCHAR(255) NOT NULL, "
+            "created_at DATETIME NOT NULL, "
+            "updated_at DATETIME NOT NULL)"
+        )
+        messages_sql = messages_sql or (
+            "CREATE TABLE messages ("
+            "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+            "conversation_id VARCHAR(36) NOT NULL, "
+            "role VARCHAR(20) NOT NULL, "
+            "content TEXT NOT NULL, "
+            "model VARCHAR(100), "
+            "created_at DATETIME NOT NULL, "
+            "FOREIGN KEY(conversation_id) REFERENCES conversations(id) "
+            "ON DELETE CASCADE)"
+        )
+        memories_sql = memories_sql or (
+            "CREATE TABLE memories ("
+            "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+            "owner_id VARCHAR(64) NOT NULL, "
+            "content TEXT NOT NULL, "
+            "content_hash VARCHAR(64) NOT NULL, "
+            "category VARCHAR(50) NOT NULL, "
+            "status VARCHAR(20) NOT NULL, "
+            "importance FLOAT NOT NULL, "
+            "is_global BOOLEAN NOT NULL, "
+            "source_conversation_id VARCHAR(36), "
+            "created_at DATETIME NOT NULL, "
+            "updated_at DATETIME NOT NULL, "
+            "CONSTRAINT uq_memories_owner_content_hash "
+            "UNIQUE (owner_id, content_hash), "
+            "CONSTRAINT ck_memories_global_only_for_instruction "
+            "CHECK (is_global = 0 OR category = 'instruction'), "
+            "FOREIGN KEY(source_conversation_id) "
+            "REFERENCES conversations(id) ON DELETE SET NULL)"
+        )
+        indexes = [
+            "CREATE INDEX ix_messages_conversation_id ON messages(conversation_id)",
+            "CREATE INDEX ix_memories_source_conversation_id ON memories(source_conversation_id)",
+            "CREATE INDEX idx_memories_owner_status_category ON memories(owner_id, status, category)",
+            "CREATE INDEX idx_memories_owner_status_updated ON memories(owner_id, status, updated_at)",
+        ]
+        return [conversations_sql, messages_sql, memories_sql], indexes
+
+    async def _assert_physical_mismatch(self, db_path, expected_text):
+        url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+        eng = create_enforcing_engine(url)
+        try:
+            with self.assertRaises(DatabaseSchemaError) as ctx:
+                await verify_db_schema(target_engine=eng)
+            self.assertIn(expected_text.lower(), str(ctx.exception).lower())
+        finally:
+            await eng.dispose()
+
+    async def test_missing_messages_model_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database(
+            "missing_messages_model.db", tables, indexes
+        )
+        await self._assert_physical_mismatch(db_path, "missing column 'model'")
+
+    async def test_missing_memories_source_column_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            memories_sql=(
+                "CREATE TABLE memories ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "owner_id VARCHAR(64) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "content_hash VARCHAR(64) NOT NULL, "
+                "category VARCHAR(50) NOT NULL, "
+                "status VARCHAR(20) NOT NULL, "
+                "importance FLOAT NOT NULL, "
+                "is_global BOOLEAN NOT NULL, "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL)"
+            )
+        )
+        indexes = [
+            index for index in indexes
+            if "ix_memories_source_conversation_id" not in index
+        ]
+        db_path = self._create_bad_database(
+            "missing_source.db", tables, indexes
+        )
+        await self._assert_physical_mismatch(
+            db_path, "missing column 'source_conversation_id'"
+        )
+
+    async def test_incorrect_column_type_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "model INTEGER, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database("wrong_type.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "type mismatch")
+
+    async def test_incorrect_nullability_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "model VARCHAR(100) NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database("wrong_nullability.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "nullability mismatch")
+
+    async def test_missing_primary_key_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            conversations_sql=(
+                "CREATE TABLE conversations ("
+                "id VARCHAR(36), "
+                "title VARCHAR(255) NOT NULL, "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database("missing_pk.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "primary-key")
+
+    async def test_missing_foreign_key_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "model VARCHAR(100), "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database("missing_fk.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "foreign-key")
+
+    async def test_incorrect_fk_cascade_action_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "model VARCHAR(100), "
+                "created_at DATETIME NOT NULL, "
+                "FOREIGN KEY(conversation_id) REFERENCES conversations(id) "
+                "ON DELETE SET NULL)"
+            )
+        )
+        db_path = self._create_bad_database("wrong_cascade.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "foreign-key")
+
+    async def test_incorrect_fk_set_null_action_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            memories_sql=(
+                "CREATE TABLE memories ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "owner_id VARCHAR(64) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "content_hash VARCHAR(64) NOT NULL, "
+                "category VARCHAR(50) NOT NULL, "
+                "status VARCHAR(20) NOT NULL, "
+                "importance FLOAT NOT NULL, "
+                "is_global BOOLEAN NOT NULL, "
+                "source_conversation_id VARCHAR(36), "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL, "
+                "CONSTRAINT uq_memories_owner_content_hash "
+                "UNIQUE (owner_id, content_hash), "
+                "CONSTRAINT ck_memories_global_only_for_instruction "
+                "CHECK (is_global = 0 OR category = 'instruction'), "
+                "FOREIGN KEY(source_conversation_id) "
+                "REFERENCES conversations(id) ON DELETE CASCADE)"
+            )
+        )
+        db_path = self._create_bad_database("wrong_set_null.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "foreign-key")
+
+    async def test_missing_unique_constraint_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            memories_sql=(
+                "CREATE TABLE memories ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "owner_id VARCHAR(64) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "content_hash VARCHAR(64) NOT NULL, "
+                "category VARCHAR(50) NOT NULL, "
+                "status VARCHAR(20) NOT NULL, "
+                "importance FLOAT NOT NULL, "
+                "is_global BOOLEAN NOT NULL, "
+                "source_conversation_id VARCHAR(36), "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL, "
+                "CONSTRAINT ck_memories_global_only_for_instruction "
+                "CHECK (is_global = 0 OR category = 'instruction'), "
+                "FOREIGN KEY(source_conversation_id) "
+                "REFERENCES conversations(id) ON DELETE SET NULL)"
+            )
+        )
+        db_path = self._create_bad_database("missing_unique.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "unique constraint")
+
+    async def test_missing_check_constraint_fails_verification(self):
+        tables, indexes = self._baseline_table_statements(
+            memories_sql=(
+                "CREATE TABLE memories ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "owner_id VARCHAR(64) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "content_hash VARCHAR(64) NOT NULL, "
+                "category VARCHAR(50) NOT NULL, "
+                "status VARCHAR(20) NOT NULL, "
+                "importance FLOAT NOT NULL, "
+                "is_global BOOLEAN NOT NULL, "
+                "source_conversation_id VARCHAR(36), "
+                "created_at DATETIME NOT NULL, "
+                "updated_at DATETIME NOT NULL, "
+                "CONSTRAINT uq_memories_owner_content_hash "
+                "UNIQUE (owner_id, content_hash), "
+                "FOREIGN KEY(source_conversation_id) "
+                "REFERENCES conversations(id) ON DELETE SET NULL)"
+            )
+        )
+        db_path = self._create_bad_database("missing_check.db", tables, indexes)
+        await self._assert_physical_mismatch(db_path, "check constraint")
+
+    async def test_missing_required_index_fails_verification(self):
+        tables, indexes = self._baseline_table_statements()
+        indexes = [
+            index for index in indexes
+            if "ix_messages_conversation_id" not in index
+        ]
+        db_path = self._create_bad_database("missing_index.db", tables, indexes)
+        await self._assert_physical_mismatch(
+            db_path, "missing required index 'ix_messages_conversation_id'"
+        )
+
+    async def test_foreign_key_delete_behaviors(self):
+        self._run_upgrade("head")
+        eng = create_enforcing_engine(self.temp_db_url)
+        try:
+            async with eng.begin() as conn:
+                await conn.execute(text(
+                    "INSERT INTO conversations "
+                    "(id,title,created_at,updated_at) VALUES "
+                    "('conv-1','Test','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+                ))
+                await conn.execute(text(
+                    "INSERT INTO messages "
+                    "(id,conversation_id,role,content,model,created_at) VALUES "
+                    "('msg-1','conv-1','user','hello',NULL,'2026-01-01T00:00:00Z')"
+                ))
+                await conn.execute(text(
+                    "INSERT INTO memories "
+                    "(id,owner_id,content,content_hash,category,status,importance,is_global,"
+                    "source_conversation_id,created_at,updated_at) VALUES "
+                    "('mem-1','default_user','test','hash','fact','approved',0.5,0,"
+                    "'conv-1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+                ))
+                await conn.execute(text("DELETE FROM conversations WHERE id='conv-1'"))
+
+                message_count = await conn.scalar(text(
+                    "SELECT COUNT(*) FROM messages WHERE id='msg-1'"
+                ))
+                memory_source = await conn.scalar(text(
+                    "SELECT source_conversation_id FROM memories WHERE id='mem-1'"
+                ))
+                self.assertEqual(message_count, 0)
+                self.assertIsNone(memory_source)
+        finally:
+            await eng.dispose()
+
+    async def test_direct_init_db_accepts_migrated_database(self):
+        self._run_upgrade("head")
+        eng = create_enforcing_engine(self.temp_db_url)
+        try:
+            with patch.object(settings, "DATABASE_URL", self.temp_db_url):
+                await init_db(target_engine=eng)
+        finally:
+            await eng.dispose()
+
+    async def test_direct_init_db_rejects_empty_database(self):
+        db_path = Path(self.temp_dir) / "init_empty.db"
+        url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+        eng = create_enforcing_engine(url)
+        with patch.object(settings, "DATABASE_URL", url):
+            with self.assertRaises(DatabaseNotMigratedError):
+                await init_db(target_engine=eng)
+        await eng.dispose()
+
+    async def test_direct_init_db_rejects_missing_migration_version(self):
+        self._run_upgrade("head")
+        conn = sqlite3.connect(self.temp_db_path)
+        conn.execute("DROP TABLE alembic_version")
+        conn.commit()
+        conn.close()
+        eng = create_enforcing_engine(self.temp_db_url)
+        try:
+            with patch.object(settings, "DATABASE_URL", self.temp_db_url):
+                with self.assertRaises(DatabaseNotMigratedError):
+                    await init_db(target_engine=eng)
+        finally:
+            await eng.dispose()
+
+    async def test_direct_init_db_rejects_outdated_revision(self):
+        self._run_upgrade("head")
+        conn = sqlite3.connect(self.temp_db_path)
+        conn.execute(
+            "UPDATE alembic_version SET version_num='outdated_direct_init'"
+        )
+        conn.commit()
+        conn.close()
+        eng = create_enforcing_engine(self.temp_db_url)
+        try:
+            with patch.object(settings, "DATABASE_URL", self.temp_db_url):
+                with self.assertRaises(DatabaseNotMigratedError):
+                    await init_db(target_engine=eng)
+        finally:
+            await eng.dispose()
+
+    async def test_direct_init_db_rejects_schema_mismatch_and_disposes_engine(self):
+        db_path = Path(self.temp_dir) / "init_bad_schema.db"
+        tables, indexes = self._baseline_table_statements(
+            messages_sql=(
+                "CREATE TABLE messages ("
+                "id VARCHAR(36) NOT NULL PRIMARY KEY, "
+                "conversation_id VARCHAR(36) NOT NULL, "
+                "role VARCHAR(20) NOT NULL, "
+                "content TEXT NOT NULL, "
+                "created_at DATETIME NOT NULL)"
+            )
+        )
+        db_path = self._create_bad_database(db_path.name, tables, indexes)
+        url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+        eng = create_enforcing_engine(url)
+        original_async_dispose = eng.dispose
+        dispose_calls = 0
+
+        async def tracked_dispose(engine_instance):
+            nonlocal dispose_calls
+            dispose_calls += 1
+            await original_async_dispose()
+
+        from sqlalchemy.ext.asyncio import AsyncEngine
+
+        with patch.object(AsyncEngine, "dispose", new=tracked_dispose):
+            with patch.object(settings, "DATABASE_URL", url):
+                with self.assertRaises(DatabaseSchemaError):
+                    await init_db(target_engine=eng)
+        self.assertEqual(dispose_calls, 1)
+
+    async def test_direct_init_db_disposes_engine_on_unexpected_verifier_error(self):
+        eng = create_enforcing_engine(self.temp_db_url)
+        original_async_dispose = eng.dispose
+        dispose_calls = 0
+
+        async def tracked_dispose(engine_instance):
+            nonlocal dispose_calls
+            dispose_calls += 1
+            await original_async_dispose()
+
+        with patch.object(AsyncEngine, "dispose", new=tracked_dispose), \
+             patch(
+                 "app.core.database.verify_db_schema",
+                 side_effect=RuntimeError("unexpected verifier connection failure"),
+             ):
+            with self.assertRaises(RuntimeError):
+                await init_db(target_engine=eng)
+
+        self.assertEqual(dispose_calls, 1)
+
+    async def test_lifespan_runs_real_schema_verification_on_migrated_database(self):
+        self._run_upgrade("head")
+        eng = create_enforcing_engine(self.temp_db_url)
+        close_mock = AsyncMock()
+
+        async def real_init_db():
+            await init_db(target_engine=eng)
+
+        with patch("app.main.startup_extraction_tasks"), \
+             patch("app.main.init_db", side_effect=real_init_db), \
+             patch("app.main.shutdown_extraction_tasks", new=AsyncMock(
+                 return_value={"completed": 0, "cancelled": 0, "timed_out": 0}
+             ),), \
+             patch("app.main.close_db", close_mock):
+            from app.main import app, lifespan
+            async with lifespan(app):
+                pass
+
+        close_mock.assert_awaited_once()
+        await eng.dispose()
 
 
 if __name__ == "__main__":

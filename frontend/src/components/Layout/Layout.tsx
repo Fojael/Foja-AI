@@ -6,6 +6,7 @@ import { MemoryView } from '../Memory/MemoryView';
 import { ErrorBanner } from '../Common/ErrorBanner';
 import type { ConversationRead, ConversationDetail } from '../../types/chat';
 import type { useMemories } from '../../hooks/useMemories';
+import type { UseVoiceOutputReturn } from '../../types/voice';
 
 interface LayoutProps {
   conversations: ConversationRead[];
@@ -17,6 +18,7 @@ interface LayoutProps {
   currentView?: 'chat' | 'memory';
   pendingSuggestionsCount?: number;
   memoryState?: ReturnType<typeof useMemories>;
+  voiceOutput?: UseVoiceOutputReturn;
   onSelectView?: (view: 'chat' | 'memory') => void;
   onSelectConversation: (id: string) => void;
   onNewChat: () => void;
@@ -35,6 +37,7 @@ export const Layout: React.FC<LayoutProps> = ({
   currentView = 'chat',
   pendingSuggestionsCount = 0,
   memoryState,
+  voiceOutput,
   onSelectView,
   onSelectConversation,
   onNewChat,
@@ -106,7 +109,24 @@ export const Layout: React.FC<LayoutProps> = ({
             onToggleSidebar={() => setIsSidebarOpen((prev) => !prev)}
             onNewChat={onNewChat}
             isSidebarOpen={isSidebarOpen}
+            voiceOutput={voiceOutput}
           />
+
+          {voiceOutput?.isEnabled && (
+            <div className="tts-info-bar" role="note">
+              <span>{voiceOutput.infoText}</span>
+              {!voiceOutput.isLanguageAvailable && (
+                <span className="tts-unavailable-lang">
+                  {' '}
+                  No voice available for {voiceOutput.selectedLanguage}.
+                </span>
+              )}
+            </div>
+          )}
+
+          {voiceOutput?.error && (
+            <ErrorBanner message={voiceOutput.error} onDismiss={voiceOutput.clearError} />
+          )}
 
           <ErrorBanner message={error} onDismiss={onDismissError} />
 
@@ -116,6 +136,7 @@ export const Layout: React.FC<LayoutProps> = ({
             onSendMessage={handleSend}
             onSelectSuggestion={handleSelectSuggestion}
             prefillMessage={prefillMessage}
+            voiceOutput={voiceOutput}
           />
         </div>
       )}

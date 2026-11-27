@@ -363,25 +363,68 @@ class TestMemoryAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.json()["status"], "rejected")
 
     # --------------------------------------------------------------------------
-    # 15. Invalid status transitions
+    # 15. Invalid status transitions (strict suggested-only state machine)
     # --------------------------------------------------------------------------
     async def test_invalid_status_transitions(self):
+        # A. Manual creation starts as approved
         c_resp = await self.client.post("/api/memories", json={"content": "Already approved on create"})
-        mem_id = c_resp.json()["id"]
+        self.assertEqual(c_resp.status_code, 201)
+        approved_id = c_resp.json()["id"]
+        self.assertEqual(c_resp.json()["status"], "approved")
 
-        # Attempting to approve an already approved memory -> 400
-        r_app = await self.client.post(f"/api/memories/{mem_id}/approve")
-        self.assertEqual(r_app.status_code, 400)
-        self.assertIn("already approved", r_app.json()["detail"])
+        # approved -> approved -> 400 (repeated requests remain rejected)
+        for _ in range(2):
+            r_app = await self.client.post(f"/api/memories/{approved_id}/approve")
+            self.assertEqual(r_app.status_code, 400)
+            self.assertIn("already approved", r_app.json()["detail"].lower())
 
-        # Reject it
-        r_rej1 = await self.client.post(f"/api/memories/{mem_id}/reject")
-        self.assertEqual(r_rej1.status_code, 200)
+        # approved -> rejected -> 400; status must remain approved
+        for _ in range(2):
+            r_rej = await self.client.post(f"/api/memories/{approved_id}/reject")
+            self.assertEqual(r_rej.status_code, 400)
+            self.assertIn("only 'suggested' memories", r_rej.json()["detail"].lower())
 
-        # Attempting to reject an already rejected memory -> 400
-        r_rej2 = await self.client.post(f"/api/memories/{mem_id}/reject")
-        self.assertEqual(r_rej2.status_code, 400)
-        self.assertIn("already rejected", r_rej2.json()["detail"])
+        get_app = await self.client.get(f"/api/memories/{approved_id}")
+        self.assertEqual(get_app.status_code, 200)
+        self.assertEqual(get_app.json()["status"], "approved")
+
+        # B. Create a suggested memory, reject it, and verify rejected state is terminal
+        async with TestSessionLocal() as session:
+            sug_mem = Memory(
+                owner_id=DEFAULT_OWNER_ID,
+                content="Suggested memory to reject permanently",
+                content_hash=compute_content_hash("Suggested memory to reject permanently"),
+                status=MemoryStatus.SUGGESTED.value,
+            )
+            session.add(sug_mem)
+            await session.commit()
+            rejected_id = sug_mem.id
+
+        # suggested -> rejected -> 200
+        r_rej_ok = await self.client.post(f"/api/memories/{rejected_id}/reject")
+        self.assertEqual(r_rej_ok.status_code, 200)
+        self.assertEqual(r_rej_ok.json()["status"], "rejected")
+
+        # rejected -> approved -> 400 (repeated requests cannot bypass); status remains rejected
+        for _ in range(2):
+            r_reapp = await self.client.post(f"/api/memories/{rejected_id}/approve")
+            self.assertEqual(r_reapp.status_code, 400)
+            self.assertIn("only 'suggested' memories", r_reapp.json()["detail"].lower())
+
+        # rejected -> rejected -> 400
+        r_rerej = await self.client.post(f"/api/memories/{rejected_id}/reject")
+        self.assertEqual(r_rerej.status_code, 400)
+        self.assertIn("already rejected", r_rerej.json()["detail"].lower())
+
+        get_rej = await self.client.get(f"/api/memories/{rejected_id}")
+        self.assertEqual(get_rej.status_code, 200)
+        self.assertEqual(get_rej.json()["status"], "rejected")
+
+        # Invalid UUID and missing record still return 404 on approve/reject
+        missing_uuid = str(uuid.uuid4())
+        for bad_id in ("not-a-uuid", missing_uuid):
+            self.assertEqual((await self.client.post(f"/api/memories/{bad_id}/approve")).status_code, 404)
+            self.assertEqual((await self.client.post(f"/api/memories/{bad_id}/reject")).status_code, 404)
 
     # --------------------------------------------------------------------------
     # 16. Deleting one memory
@@ -477,6 +520,12 @@ class TestMemoryAPI(unittest.IsolatedAsyncioTestCase):
         # Owner B attempts to patch -> 404
         patch_resp = await self.client.patch(f"/api/memories/{mem_id}", json={"content": "Hacked"})
         self.assertEqual(patch_resp.status_code, 404)
+
+        # Owner B attempts to approve or reject -> 404
+        app_resp = await self.client.post(f"/api/memories/{mem_id}/approve")
+        self.assertEqual(app_resp.status_code, 404)
+        rej_resp = await self.client.post(f"/api/memories/{mem_id}/reject")
+        self.assertEqual(rej_resp.status_code, 404)
 
         # Owner B attempts to delete -> 404
         del_resp = await self.client.delete(f"/api/memories/{mem_id}")

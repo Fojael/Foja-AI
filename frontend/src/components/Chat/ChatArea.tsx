@@ -1,5 +1,6 @@
 import React, { useRef, useEffect } from 'react';
 import type { ConversationDetail } from '../../types/chat';
+import type { UseVoiceOutputReturn } from '../../types/voice';
 import { MessageBubble } from './MessageBubble';
 import { ThinkingIndicator } from './ThinkingIndicator';
 import { MessageComposer } from './MessageComposer';
@@ -11,6 +12,7 @@ interface ChatAreaProps {
   onSendMessage: (message: string) => void;
   onSelectSuggestion: (prompt: string) => void;
   prefillMessage: string;
+  voiceOutput?: UseVoiceOutputReturn;
 }
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
@@ -19,6 +21,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onSendMessage,
   onSelectSuggestion,
   prefillMessage,
+  voiceOutput,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -43,6 +46,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           <div className="messages-container">
             {messages.map((msg, index) => {
               const isLast = index === messages.length - 1;
+              const isStreaming = isLoading && isLast && msg.role === 'assistant';
               const isWaitingForFirstChunk =
                 isLoading && msg.role === 'assistant' && !msg.content && isLast;
 
@@ -50,11 +54,25 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 return <ThinkingIndicator key={msg.id} />;
               }
 
+              const isSpeakingThis =
+                Boolean(voiceOutput?.isSpeaking) &&
+                voiceOutput?.speakingMessageId === msg.id;
+
               return (
                 <MessageBubble
                   key={msg.id}
                   message={msg}
-                  isStreaming={isLoading && isLast && msg.role === 'assistant'}
+                  isStreaming={isStreaming}
+                  ttsSupported={voiceOutput?.isSupported}
+                  ttsEnabled={voiceOutput?.isEnabled}
+                  ttsLanguageAvailable={voiceOutput?.isLanguageAvailable}
+                  isSpeakingThis={isSpeakingThis}
+                  onListen={
+                    voiceOutput
+                      ? (text, messageId) => voiceOutput.speak(text, messageId)
+                      : undefined
+                  }
+                  onStopSpeaking={voiceOutput?.stop}
                 />
               );
             })}

@@ -199,7 +199,7 @@ class TestMemoryExtractionHardening(unittest.IsolatedAsyncioTestCase):
     # 2. Bangladesh-Focused Sensitive Data Protection
     # --------------------------------------------------------------------------
     def test_sensitive_data_bangladesh_mobile_numbers(self):
-        """Test detection of Bangladesh mobile numbers (+8801..., 01...)."""
+        """Test detection and full redaction (including +) of Bangladesh mobile numbers."""
         samples = [
             "User contact phone number is +8801712345678",
             "Call me at 01712-345678 tomorrow",
@@ -209,9 +209,18 @@ class TestMemoryExtractionHardening(unittest.IsolatedAsyncioTestCase):
             "Contact: 01412345678",
             "Number: 01512345678",
             "Number: 01612345678",
+            "008801712345678",
+            "01712345678",
         ]
         for s in samples:
             self.assertTrue(contains_sensitive_data(s), f"Failed to detect BD mobile: {s}")
+            redacted = redact_sensitive_data(s)
+            self.assertFalse(contains_sensitive_data(redacted), f"Digits leaked in: {redacted}")
+
+        self.assertEqual(redact_sensitive_data("+8801712345678"), "[REDACTED]")
+        self.assertEqual(redact_sensitive_data("Call +8801712345678 please"), "Call [REDACTED] please")
+        self.assertEqual(redact_sensitive_data("008801712345678"), "[REDACTED]")
+        self.assertEqual(redact_sensitive_data("01712345678"), "[REDACTED]")
 
     def test_sensitive_data_bangladesh_national_id(self):
         """Test detection of Bangladesh 10-digit Smart NID, 13-digit and 17-digit Old NID."""
@@ -310,6 +319,38 @@ class TestMemoryExtractionHardening(unittest.IsolatedAsyncioTestCase):
         self.assertIn("[REDACTED]", redacted)
         self.assertNotIn("SuperSecret123!", redacted)
         self.assertNotIn("01712-345678", redacted)
+
+    def test_pre_inference_redaction_multiword_quoted_and_unquoted_secrets(self):
+        cases = [
+            (
+                'My password is "Secret 123!" and I like Go',
+                ["Secret", "123!"],
+                ["and I like Go"],
+            ),
+            (
+                "My password is 'Secret With Spaces'",
+                ["Secret", "With", "Spaces"],
+                [],
+            ),
+            (
+                'api_key="abc def ghi" and I prefer FastAPI',
+                ["abc", "def", "ghi"],
+                ["and I prefer FastAPI"],
+            ),
+            (
+                "api_key=sk-proj-abcdefghijklmnopqrstuvwxyz123456 and I use SQLite",
+                ["sk-proj-"],
+                ["and I use SQLite"],
+            ),
+        ]
+        for raw, forbidden_parts, expected_safe_parts in cases:
+            with self.subTest(raw=raw):
+                redacted = redact_sensitive_data(raw)
+                self.assertIn("[REDACTED]", redacted)
+                for bad in forbidden_parts:
+                    self.assertNotIn(bad, redacted)
+                for safe in expected_safe_parts:
+                    self.assertIn(safe, redacted)
 
     # --------------------------------------------------------------------------
     # 4. Streaming Disconnect and Real ASGI Client Regression Tests

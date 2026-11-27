@@ -4,9 +4,24 @@ import type { MessageRead } from '../../types/chat';
 interface MessageBubbleProps {
   message: MessageRead;
   isStreaming?: boolean;
+  ttsSupported?: boolean;
+  ttsEnabled?: boolean;
+  ttsLanguageAvailable?: boolean;
+  isSpeakingThis?: boolean;
+  onListen?: (text: string, messageId: string) => void;
+  onStopSpeaking?: () => void;
 }
 
-export const MessageBubble: React.FC<MessageBubbleProps> = ({ message, isStreaming = false }) => {
+export const MessageBubble: React.FC<MessageBubbleProps> = ({
+  message,
+  isStreaming = false,
+  ttsSupported = false,
+  ttsEnabled = false,
+  ttsLanguageAvailable = true,
+  isSpeakingThis = false,
+  onListen,
+  onStopSpeaking,
+}) => {
   const isUser = message.role === 'user';
 
   const formattedTime = React.useMemo(() => {
@@ -17,6 +32,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({ message, isStreami
       return '';
     }
   }, [message.created_at]);
+
+  const showTtsControl = !isUser && ttsSupported && ttsEnabled;
+  const isListenDisabled =
+    isStreaming || !message.content.trim() || (!isSpeakingThis && !ttsLanguageAvailable);
 
   return (
     <div className={`message-wrapper ${isUser ? 'user' : 'assistant'}`}>
@@ -34,6 +53,29 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({ message, isStreami
           )}
           {formattedTime && (
             <span className="message-time">{formattedTime}</span>
+          )}
+          {showTtsControl && (
+            <button
+              type="button"
+              disabled={isListenDisabled}
+              className={`btn-msg-tts ${isSpeakingThis ? 'speaking' : ''}`}
+              onClick={() =>
+                isSpeakingThis
+                  ? onStopSpeaking?.()
+                  : onListen?.(message.content, message.id)
+              }
+              aria-label={isSpeakingThis ? 'Stop' : 'Listen'}
+              aria-pressed={isSpeakingThis}
+              title={
+                isStreaming
+                  ? 'Wait for response to finish before listening'
+                  : isSpeakingThis
+                    ? 'Stop reading this response'
+                    : 'Listen to this response'
+              }
+            >
+              {isSpeakingThis ? '⏹ Stop (Playing)' : '▶ Listen'}
+            </button>
           )}
         </div>
 

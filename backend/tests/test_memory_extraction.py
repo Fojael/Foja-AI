@@ -197,6 +197,27 @@ class TestMemoryExtraction(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(parse_extraction_response(unknown_category), [])
 
+    def test_strict_response_requires_exact_schema_version(self):
+        # Missing schema_version must be rejected
+        missing_version = json.dumps({
+            "memories": [{"content": "User prefers Python.", "category": "preference", "importance": 0.8}]
+        })
+        self.assertEqual(parse_extraction_response(missing_version), [])
+        self.assertEqual(parse_extraction_response(json.dumps({"memories": []})), [])
+
+        # Unsupported versions must be rejected
+        for bad_ver in ("2.0", "0.9", "", 1.0, None):
+            bad_payload = json.dumps({"schema_version": bad_ver, "memories": []})
+            with self.subTest(bad_ver=bad_ver):
+                self.assertEqual(parse_extraction_response(bad_payload), [])
+
+        # Valid empty and populated versioned responses are accepted
+        self.assertEqual(parse_extraction_response(strict_extraction_json([])), [])
+        valid_populated = strict_extraction_json([
+            {"content": "User prefers Python.", "category": "preference", "importance": 0.8}
+        ])
+        self.assertEqual(len(parse_extraction_response(valid_populated)), 1)
+
     def test_pre_inference_redaction_preserves_safe_text(self):
         redacted_password = redact_sensitive_data(
             "I prefer Python and my password is SuperSecret123!"

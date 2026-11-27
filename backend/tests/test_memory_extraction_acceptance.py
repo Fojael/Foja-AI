@@ -198,8 +198,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
     async def test_extraction_quality_temporary_and_irrelevant_information_filtered(self):
         """Category D: Temporary queries (weather, time, math) must produce empty extraction results."""
-        # For temporary queries, the LLM prompt instructs returning an empty JSON array []
-        raw_json = "[]"
+        raw_json = strict_extraction_json([])
         candidates = parse_extraction_response(raw_json)
         self.assertEqual(candidates, [])
 
@@ -260,7 +259,7 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
 
         # Mock model properly following prompt rule #2: strictly ignore assistant statements
         with patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
-            mock_ai.return_value = "[]"
+            mock_ai.return_value = strict_extraction_json([])
             async with TestSessionLocal() as session:
                 candidates = await extract_candidates_from_conversation(conv.id, session)
                 self.assertEqual(candidates, [])
@@ -358,6 +357,184 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("I prefer Go", payload_text)
                 self.assertIn("[REDACTED]", payload_text)
                 self.assertNotIn("Secret123!", payload_text)
+
+    async def test_mocked_ollama_redacts_user_and_assistant_multiword_secrets(self):
+        """Full pipeline: both user and assistant multi-word secrets are redacted before Ollama."""
+        async with TestSessionLocal() as session:
+            conv = Conversation(title="Multiword Secret Redaction Test")
+            session.add(conv)
+            await session.flush()
+            session.add_all([
+                Message(
+                    conversation_id=conv.id,
+                    role="user",
+                    content='My password is "Secret 123!" and I like Go for backend.',
+                ),
+                Message(
+                    conversation_id=conv.id,
+                    role="assistant",
+                    content='Noted! Avoid sharing api_key="abc def ghi" or secret=\'Secret With Spaces\'.',
+                ),
+            ])
+            await session.commit()
+
+            strict_response = strict_extraction_json([
+                {"content": "User likes Go for backend.", "category": "preference", "importance": 0.8}
+            ])
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_response
+                candidates = await extract_candidates_from_conversation(conv.id, session)
+
+                payload_text = mock_ai.call_args.kwargs["messages"][0]["content"]
+                self.assertIn("I like Go for backend.", payload_text)
+                self.assertIn("[REDACTED]", payload_text)
+                self.assertNotIn("Secret 123!", payload_text)
+                self.assertNotIn("123!", payload_text)
+                self.assertNotIn("abc def ghi", payload_text)
+                self.assertNotIn("Secret With Spaces", payload_text)
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(candidates[0].content, "User likes Go for backend.")
+
+    async def test_full_pipeline_rejects_missing_schema_version(self):
+        """Full pipeline rejects Ollama output missing schema_version."""
+        async with TestSessionLocal() as session:
+            conv = Conversation(title="Missing Schema Version Test")
+            session.add(conv)
+            await session.flush()
+            session.add(Message(
+                conversation_id=conv.id,
+                role="user",
+                content="I prefer Python for backend development.",
+            ))
+            await session.commit()
+
+            missing_ver_json = json.dumps({
+                "memories": [
+                    {"content": "User prefers Python for backend development.", "category": "preference", "importance": 0.8}
+                ]
+            })
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = missing_ver_json
+                candidates = await extract_candidates_from_conversation(conv.id, session)
+                self.assertEqual(candidates, [])
+
+    async def test_full_pipeline_grounding_adoption_mixed_question_window_and_negation(self):
+        """Full pipeline tests for adoption, mixed statement+question, windowing, and negation."""
+        # 1. Explicit adoption of assistant recommendation succeeds; unconfirmed recommendation fails
+        async with TestSessionLocal() as session:
+            conv_adopt = Conversation(title="Adoption Test")
+            session.add(conv_adopt)
+            await session.flush()
+            session.add_all([
+                Message(conversation_id=conv_adopt.id, role="user", content="Which database should I use?"),
+                Message(conversation_id=conv_adopt.id, role="assistant", content="I recommend PostgreSQL."),
+                Message(conversation_id=conv_adopt.id, role="user", content="Yes, let's use PostgreSQL."),
+            ])
+            await session.commit()
+
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_extraction_json([
+                    {"content": "User uses PostgreSQL.", "category": "project", "importance": 0.8}
+                ])
+                adopted = await extract_candidates_from_conversation(conv_adopt.id, session)
+                self.assertEqual(len(adopted), 1)
+                self.assertEqual(adopted[0].content, "User uses PostgreSQL.")
+
+        async with TestSessionLocal() as session:
+            conv_unconfirmed = Conversation(title="Unconfirmed Assistant Rec")
+            session.add(conv_unconfirmed)
+            await session.flush()
+            session.add_all([
+                Message(conversation_id=conv_unconfirmed.id, role="user", content="Which database should I use?"),
+                Message(conversation_id=conv_unconfirmed.id, role="assistant", content="I recommend PostgreSQL."),
+            ])
+            await session.commit()
+
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_extraction_json([
+                    {"content": "User uses PostgreSQL.", "category": "project", "importance": 0.8}
+                ])
+                unconfirmed = await extract_candidates_from_conversation(conv_unconfirmed.id, session)
+                self.assertEqual(unconfirmed, [])
+
+        # 2. Mixed statement + question: statement grounded, question rejected
+        async with TestSessionLocal() as session:
+            conv_mixed = Conversation(title="Mixed Statement Question")
+            session.add(conv_mixed)
+            await session.flush()
+            session.add(Message(
+                conversation_id=conv_mixed.id,
+                role="user",
+                content="I prefer Python for backend. Can you help me?",
+            ))
+            await session.commit()
+
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_extraction_json([
+                    {"content": "User prefers Python for backend.", "category": "preference", "importance": 0.8},
+                    {"content": "Can you help me?", "category": "fact", "importance": 0.5},
+                ])
+                mixed = await extract_candidates_from_conversation(conv_mixed.id, session)
+                self.assertEqual(len(mixed), 1)
+                self.assertEqual(mixed[0].content, "User prefers Python for backend.")
+
+        # 3. Transcript window consistency: older excluded user messages cannot ground
+        async with TestSessionLocal() as session:
+            conv_window = Conversation(title="Window Consistency")
+            session.add(conv_window)
+            await session.flush()
+            base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+            session.add_all([
+                Message(
+                    conversation_id=conv_window.id,
+                    role="user",
+                    content="I love Erlang for distributed systems.",
+                    created_at=base_time,
+                ),
+                Message(
+                    conversation_id=conv_window.id,
+                    role="user",
+                    content="I prefer Python for backend.",
+                    created_at=base_time.replace(minute=1),
+                ),
+                Message(
+                    conversation_id=conv_window.id,
+                    role="assistant",
+                    content="Python is great for backend.",
+                    created_at=base_time.replace(minute=2),
+                ),
+            ])
+            await session.commit()
+
+            with patch.object(settings, "MEMORY_EXTRACTION_ENABLED", True), \
+                 patch.object(settings, "MEMORY_EXTRACTION_MAX_MESSAGES", 2), \
+                 patch("app.services.memory.extraction.generate_chat_response", new_callable=AsyncMock) as mock_ai:
+                mock_ai.return_value = strict_extraction_json([
+                    {"content": "User loves Erlang for distributed systems.", "category": "preference", "importance": 0.8},
+                    {"content": "User prefers Python for backend.", "category": "preference", "importance": 0.8},
+                ])
+                windowed = await extract_candidates_from_conversation(conv_window.id, session)
+                self.assertEqual(len(windowed), 1)
+                self.assertEqual(windowed[0].content, "User prefers Python for backend.")
+
+        # 4. Negation, explicit correction, and contradictory statements reject positive candidate
+        negation_cases = [
+            "I never use Python for backend.",
+            "I don't use Python, I use Go.",
+            "I love Python for backend. Actually, I never use Python for backend anymore.",
+        ]
+        for neg_text in negation_cases:
+            with self.subTest(neg_text=neg_text):
+                self.assertFalse(is_candidate_grounded_in_user_messages(
+                    "User uses Python for backend.",
+                    [neg_text],
+                    [],
+                ))
 
     async def test_extraction_malformed_and_markdown_json_handling(self):
         """Verify strict markdown, malformed JSON, and legacy response rejection."""
@@ -626,15 +803,29 @@ class TestMemoryExtractionAcceptance(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(res_after.items), 1)
             self.assertEqual(res_after.items[0].id, mem_id)
 
-        # 5. Reject via API
-        rej_resp = await self.client.post(f"/api/memories/{mem_id}/reject")
+        # 5. Attempting to reject an already-approved memory is blocked (400)
+        rej_approved_resp = await self.client.post(f"/api/memories/{mem_id}/reject")
+        self.assertEqual(rej_approved_resp.status_code, 400)
+
+        # 6. Reject a separate suggested memory via API
+        async with TestSessionLocal() as session:
+            cand_reject = CandidateMemoryItem(
+                content="User dislikes Docker containers.",
+                category="preference",
+                importance=0.7,
+            )
+            saved_rej = await save_extracted_candidates([cand_reject], conv.id, owner, session)
+            self.assertEqual(len(saved_rej), 1)
+            rej_mem_id = saved_rej[0].id
+
+        rej_resp = await self.client.post(f"/api/memories/{rej_mem_id}/reject")
         self.assertEqual(rej_resp.status_code, 200)
         self.assertEqual(rej_resp.json()["status"], "rejected")
 
-        # 6. Excluded from retrieval after rejection
+        # 7. Excluded from retrieval after rejection
         async with TestSessionLocal() as session:
             res_rejected = await retrieve_relevant_memories(
-                user_message="Which database do I prefer: PostgreSQL or MongoDB?",
+                user_message="Should we run Docker containers?",
                 owner_id=owner,
                 db=session,
             )

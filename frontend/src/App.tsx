@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useChat } from './hooks/useChat';
 import { useMemories } from './hooks/useMemories';
+import { useVoiceOutput } from './hooks/useVoiceOutput';
 import { Layout } from './components/Layout/Layout';
 
 export const App: React.FC = () => {
@@ -22,6 +23,51 @@ export const App: React.FC = () => {
   } = useChat();
 
   const memoryState = useMemories();
+  const voiceOutput = useVoiceOutput({ initialLanguage: 'en-US' });
+
+  // Stop speech if the currently spoken message disappears (e.g., conversation deleted/reset)
+  useEffect(() => {
+    if (!voiceOutput.isSpeaking || !voiceOutput.speakingMessageId) return;
+    const stillExists = activeConversation?.messages.some(
+      (m) => m.id === voiceOutput.speakingMessageId
+    );
+    if (!stillExists) {
+      voiceOutput.stop();
+    }
+  }, [activeConversation, voiceOutput]);
+
+  const handleSelectConversation = useCallback(
+    (id: string) => {
+      voiceOutput.stop();
+      selectConversation(id);
+    },
+    [selectConversation, voiceOutput]
+  );
+
+  const handleNewChat = useCallback(() => {
+    voiceOutput.stop();
+    startNewChat();
+  }, [startNewChat, voiceOutput]);
+
+  const handleDeleteConversation = useCallback(
+    async (id: string) => {
+      if (activeConversationId === id) {
+        voiceOutput.stop();
+      }
+      await deleteConversation(id);
+    },
+    [activeConversationId, deleteConversation, voiceOutput]
+  );
+
+  const handleSelectView = useCallback(
+    (view: 'chat' | 'memory') => {
+      if (view !== 'chat') {
+        voiceOutput.stop();
+      }
+      setCurrentView(view);
+    },
+    [voiceOutput]
+  );
 
   if (isInitialLoading) {
     return (
@@ -44,10 +90,11 @@ export const App: React.FC = () => {
       currentView={currentView}
       pendingSuggestionsCount={memoryState.stats.suggested}
       memoryState={memoryState}
-      onSelectView={setCurrentView}
-      onSelectConversation={selectConversation}
-      onNewChat={startNewChat}
-      onDeleteConversation={deleteConversation}
+      voiceOutput={voiceOutput}
+      onSelectView={handleSelectView}
+      onSelectConversation={handleSelectConversation}
+      onNewChat={handleNewChat}
+      onDeleteConversation={handleDeleteConversation}
       onSendMessage={sendMessage}
       onDismissError={dismissError}
     />

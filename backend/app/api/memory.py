@@ -373,10 +373,57 @@ async def update_memory(
     return memory
 
 
+async def _transition_suggested_memory(
+    memory_id: str,
+    target_status: MemoryStatus,
+    owner_id: str,
+    db: AsyncSession,
+) -> Memory:
+    """
+    Enforce the memory review state machine: only 'suggested' memories may be
+    transitioned to 'approved' or 'rejected'.
+    """
+    validate_uuid(memory_id)
+
+    res = await db.execute(
+        select(Memory).where(
+            Memory.id == memory_id,
+            Memory.owner_id == owner_id,
+        )
+    )
+    memory = res.scalar_one_or_none()
+    if not memory:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Memory '{memory_id}' not found."
+        )
+
+    if memory.status != MemoryStatus.SUGGESTED.value:
+        if memory.status == target_status.value:
+            detail = f"Memory is already {target_status.value}."
+        else:
+            detail = (
+                f"Cannot transition memory from '{memory.status}' to "
+                f"'{target_status.value}'. Only 'suggested' memories can be "
+                f"{target_status.value}."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=detail,
+        )
+
+    memory.status = target_status.value
+    memory.updated_at = datetime.now(timezone.utc)
+
+    await db.commit()
+    await db.refresh(memory)
+    return memory
+
+
 @router.post(
     "/{memory_id}/approve",
     response_model=MemoryRead,
-    summary="Approve a memory",
+    summary="Approve a suggested memory",
     status_code=status.HTTP_200_OK,
 )
 async def approve_memory(
@@ -385,42 +432,21 @@ async def approve_memory(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Transition a memory to 'approved' status.
-    Returns HTTP 400 if the memory is already approved.
+    Transition a 'suggested' memory to 'approved' status.
+    Returns HTTP 400 for any non-'suggested' status ('approved' or 'rejected').
     """
-    validate_uuid(memory_id)
-
-    res = await db.execute(
-        select(Memory).where(
-            Memory.id == memory_id,
-            Memory.owner_id == owner_id,
-        )
+    return await _transition_suggested_memory(
+        memory_id=memory_id,
+        target_status=MemoryStatus.APPROVED,
+        owner_id=owner_id,
+        db=db,
     )
-    memory = res.scalar_one_or_none()
-    if not memory:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Memory '{memory_id}' not found."
-        )
-
-    if memory.status == MemoryStatus.APPROVED.value:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Memory is already approved."
-        )
-
-    memory.status = MemoryStatus.APPROVED.value
-    memory.updated_at = datetime.now(timezone.utc)
-
-    await db.commit()
-    await db.refresh(memory)
-    return memory
 
 
 @router.post(
     "/{memory_id}/reject",
     response_model=MemoryRead,
-    summary="Reject a memory",
+    summary="Reject a suggested memory",
     status_code=status.HTTP_200_OK,
 )
 async def reject_memory(
@@ -429,36 +455,15 @@ async def reject_memory(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Transition a memory to 'rejected' status.
-    Returns HTTP 400 if the memory is already rejected.
+    Transition a 'suggested' memory to 'rejected' status.
+    Returns HTTP 400 for any non-'suggested' status ('approved' or 'rejected').
     """
-    validate_uuid(memory_id)
-
-    res = await db.execute(
-        select(Memory).where(
-            Memory.id == memory_id,
-            Memory.owner_id == owner_id,
-        )
+    return await _transition_suggested_memory(
+        memory_id=memory_id,
+        target_status=MemoryStatus.REJECTED,
+        owner_id=owner_id,
+        db=db,
     )
-    memory = res.scalar_one_or_none()
-    if not memory:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Memory '{memory_id}' not found."
-        )
-
-    if memory.status == MemoryStatus.REJECTED.value:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Memory is already rejected."
-        )
-
-    memory.status = MemoryStatus.REJECTED.value
-    memory.updated_at = datetime.now(timezone.utc)
-
-    await db.commit()
-    await db.refresh(memory)
-    return memory
 
 
 @router.delete(

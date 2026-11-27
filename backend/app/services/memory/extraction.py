@@ -25,16 +25,6 @@ logger = logging.getLogger("foja.memory.extraction")
 # Supported valid categories matching MemoryCategory enum
 VALID_CATEGORIES: Set[str] = {c.value for c in MemoryCategory}
 
-# Category normalization mapping
-CATEGORY_NORMALIZATION: Dict[str, str] = {
-    "preference": "preference",
-    "fact": "fact",
-    "project": "project",
-    "instruction": "instruction",
-    "personal": "personal",
-    "context": "fact",  # Contextual facts map to fact
-}
-
 # Regex patterns for detecting sensitive data, credentials, and PII
 SENSITIVE_PATTERNS = [
     # 1. API Keys & Access Tokens
@@ -54,7 +44,10 @@ SENSITIVE_PATTERNS = [
     # 2. Passwords, Credentials & Private Keys
     re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----", re.IGNORECASE),
     re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", re.IGNORECASE),
-    re.compile(r"\b(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token)\s*(?:is\s+|[:=]\s*)\S+", re.IGNORECASE),
+    re.compile(
+        r"\b(?:password|passwd|pwd|secret|api[_-]?key|auth[_-]?token)\s*(?:is\s+|[:=]\s*)(?:\"[^\"]+\"|'[^']+'|\S+)",
+        re.IGNORECASE,
+    ),
 
     # 3. Payment & Banking Credentials
     # Credit Card Numbers
@@ -66,8 +59,8 @@ SENSITIVE_PATTERNS = [
     # Card Security Codes (CVV/CVC/CID)
     re.compile(r"\b(?:card\s+)?(?:cvv2?|cvc2?|cid|security\s*code|card\s*code)\b(?:\s*(?:is|:|=)\s*|\s+)\d{3,4}\b", re.IGNORECASE),
 
-    # 4. Bangladesh Mobile Phone Numbers (+8801[3-9]..., 01[3-9]...)
-    re.compile(r"\b(?:\+?880\s*|00880\s*|0)1[3-9]\d{2}[-\s]?\d{6}\b"),
+    # 4. Bangladesh Mobile Phone Numbers (+8801[3-9]..., 008801[3-9]..., 01[3-9]...)
+    re.compile(r"(?<!\w)(?:\+?880\s*|00880\s*|0)1[3-9]\d{2}[-\s]?\d{6}\b"),
 
     # 5. Bangladesh National Identity Numbers (NID)
     re.compile(r"\b(?:nid|national\s*(?:id|identity))\b.{0,20}\b\d{10,17}\b", re.IGNORECASE),
@@ -161,7 +154,7 @@ class ExtractionResponse(BaseModel):
     """Version 1.0 contract for Ollama extraction responses."""
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0"]
     memories: List[CandidateMemoryItem] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -263,6 +256,42 @@ def validate_candidate_content(content: str) -> bool:
     return True
 
 
+NEGATIVE_POLARITY_PATTERN = re.compile(
+    r"\b(?:not|never|no\s+longer|don't|do\s+not|doesn't|does\s+not|didn't|did\s+not|"
+    r"dislike|dislikes|hate|hates|avoid|avoids|stop|stopped|quit|dropped|won't|will\s+not|cannot|can't)\b",
+    re.IGNORECASE,
+)
+HYPOTHETICAL_OR_TEMP_PATTERN = re.compile(
+    r"\b(?:maybe|might|could|would|should|hypothetical|imagine|if\s+i|for\s+now|temporarily)\b",
+    re.IGNORECASE,
+)
+QUESTION_START_PATTERN = re.compile(
+    r"^\s*(?:what|how|why|when|where|who|which|is\s+it|can\s+you|could\s+you|do\s+you|would\s+you|should\s+i)\b",
+    re.IGNORECASE,
+)
+ACCEPTANCE_PATTERN = re.compile(
+    r"\b(?:yes|yeah|yep|okay|ok|sure|sounds\s+good|good\s+idea|great\s+idea|"
+    r"let'?s\s+(?:use|go\s+with|pick|choose|do)|i'?ll\s+(?:use|go\s+with|pick|choose)|"
+    r"i\s+(?:will|decided\s+to|choose\s+to|want\s+to)\s+(?:use|go\s+with|pick|choose)|"
+    r"we\s+(?:can|will)\s+use|agreed|deal)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_user_clauses(msg: str) -> List[str]:
+    """Split a user message into independent sentences and contrast clauses."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", msg) if s.strip()]
+    clauses: List[str] = []
+    for sent in sentences:
+        parts = re.split(
+            r",\s*(?=(?:but|however|though|actually|instead|and\s+i|i\s+|no\s+|not\s+|never\s+))",
+            sent,
+            flags=re.IGNORECASE,
+        )
+        clauses.extend(p.strip() for p in parts if p.strip())
+    return clauses
+
+
 def is_candidate_grounded_in_user_messages(
     candidate_content: str,
     user_messages: List[str],
@@ -270,13 +299,14 @@ def is_candidate_grounded_in_user_messages(
 ) -> bool:
     """
     Deterministically verify that a candidate memory is grounded in user-authored statements.
-    Ensures assistant recommendations, plans, or assumptions are not attributed to the user
-    unless explicitly adopted or mentioned in user messages.
+    - Evaluates independent sentence/clause statements so a trailing question does not discard
+      an explicit durable statement in the same message.
+    - Supports explicit user confirmation/adoption of assistant recommendations.
+    - Rejects positive candidates contradicted by negative/corrective user statements.
     """
     if not user_messages:
         return False
 
-    # Require substantive grounding even in conversations with no assistant messages.
     cand_tokens = {
         w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", candidate_content.lower())
         if w not in COMMON_STOPWORDS
@@ -285,28 +315,73 @@ def is_candidate_grounded_in_user_messages(
         return False
 
     normalized_candidate = " ".join(candidate_content.lower().strip().split())
+    cand_is_negative = bool(NEGATIVE_POLARITY_PATTERN.search(normalized_candidate))
+
+    asst_tokens: Set[str] = set()
+    for amsg in assistant_messages:
+        asst_tokens.update(
+            w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", amsg.lower())
+            if w not in COMMON_STOPWORDS
+        )
+
+    grounded = False
+    contradicted = False
 
     for msg in user_messages:
-        normalized = " ".join(msg.lower().strip().split())
-        msg_tokens = {
-            w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", normalized)
-            if w not in COMMON_STOPWORDS
-        }
-        overlap = cand_tokens & msg_tokens
+        for clause in _split_user_clauses(msg):
+            normalized = " ".join(clause.lower().strip().split())
+            if not normalized:
+                continue
 
-        if "?" in msg or re.search(
-            r"\b(?:maybe|might|could|would|should|hypothetical|imagine|if\s+i|for\s+now|temporarily)\b",
-            normalized,
-            re.IGNORECASE,
-        ):
-            continue
+            if clause.strip().endswith("?") or QUESTION_START_PATTERN.search(normalized):
+                continue
 
-        if len(overlap) >= 2:
-            return True
-        if len(cand_tokens) == 1 and normalized_candidate in normalized:
-            return True
+            if HYPOTHETICAL_OR_TEMP_PATTERN.search(normalized):
+                continue
 
-    return False
+            clause_tokens = {
+                w for w in re.findall(r"\b[a-z0-9_-]{2,}\b", normalized)
+                if w not in COMMON_STOPWORDS
+            }
+            overlap = cand_tokens & clause_tokens
+            if not overlap:
+                continue
+
+            clause_is_negative = bool(NEGATIVE_POLARITY_PATTERN.search(normalized))
+
+            # Contradiction detection: positive candidate vs negative/corrective user clause
+            if not cand_is_negative and clause_is_negative:
+                if (
+                    len(overlap) >= 2
+                    or (len(cand_tokens) == 1 and len(overlap) == 1)
+                    or (len(clause_tokens - overlap) <= 1)
+                ):
+                    contradicted = True
+                continue
+
+            # Negative candidate vs positive user affirmation (ambiguous/contradictory)
+            if cand_is_negative and not clause_is_negative:
+                if len(overlap) >= 2 or len(cand_tokens) == 1:
+                    contradicted = True
+                continue
+
+            # Polarity matches: check direct user grounding
+            if len(overlap) >= 2 or (len(cand_tokens) == 1 and normalized_candidate in normalized):
+                grounded = True
+                continue
+
+            # Explicit user adoption of an assistant recommendation
+            if (
+                not cand_is_negative
+                and not clause_is_negative
+                and assistant_messages
+                and ACCEPTANCE_PATTERN.search(normalized)
+                and len(overlap) >= 1
+                and cand_tokens.issubset(clause_tokens | asst_tokens)
+            ):
+                grounded = True
+
+    return grounded and not contradicted
 
 
 def is_transient_conversation(user_messages: List[str]) -> bool:
@@ -405,7 +480,12 @@ async def extract_candidates_from_conversation(
     if not messages:
         return []
 
-    # Check that there is at least one user message
+    # Bound to the most recent messages first so transient filtering, redaction,
+    # inference, and source grounding all operate on the exact same transcript window.
+    if len(messages) > settings.MEMORY_EXTRACTION_MAX_MESSAGES:
+        messages = messages[-settings.MEMORY_EXTRACTION_MAX_MESSAGES:]
+
+    # Check that there is at least one user message in the bounded window
     user_msgs = [m for m in messages if m.role == "user"]
     if not user_msgs:
         return []
@@ -417,10 +497,6 @@ async def extract_candidates_from_conversation(
     if is_transient_conversation(user_texts):
         logger.debug("Skipping extraction: conversation consists solely of transient queries.")
         return []
-
-    # Limit to the most recent messages configured
-    if len(messages) > settings.MEMORY_EXTRACTION_MAX_MESSAGES:
-        messages = messages[-settings.MEMORY_EXTRACTION_MAX_MESSAGES:]
 
     # Resource limits are enforced before sensitive redaction and inference.
     for msg in messages:
